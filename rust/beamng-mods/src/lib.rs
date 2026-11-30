@@ -1,0 +1,1958 @@
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use zip::ZipArchive;
+
+pub const CATEGORIES: [&str; 9] = [
+    "Veiculos completos",
+    "Configs e carrocerias",
+    "Pecas e upgrades",
+    "Mapas",
+    "Graficos",
+    "Sons",
+    "UI-HUD",
+    "Mecanica-gameplay",
+    "Outros",
+];
+pub const MANAGED_FOLDERS: [&str; 9] = [
+    "Configs e carrocerias",
+    "Graficos",
+    "Mapas",
+    "Mecanica-gameplay",
+    "Mods de graficos",
+    "Pecas e upgrades",
+    "Sons",
+    "UI-HUD",
+    "Veiculos completos",
+];
+pub const MAX_METADATA_BYTES: u64 = 1_048_576;
+const MAX_INFO_JSON_FILES: usize = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModState {
+    Active,
+    Disabled,
+    Ignored,
+}
+
+impl ModState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Ativo",
+            Self::Disabled => "Desativado",
+            Self::Ignored => "Ignorado",
+        }
+    }
+
+    pub fn from_source(source: SourceState, recognized: bool) -> Self {
+        if !recognized {
+            return Self::Ignored;
+        }
+        match source {
+            SourceState::Active => Self::Active,
+            SourceState::Disabled => Self::Disabled,
+        }
+    }
+
+    pub fn source(self) -> Option<SourceState> {
+        match self {
+            Self::Active => Some(SourceState::Active),
+            Self::Disabled => Some(SourceState::Disabled),
+            Self::Ignored => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SourceState {
+    Active,
+    Disabled,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModItem {
+    pub path: PathBuf,
+    pub subfolder: Option<String>,
+    pub name: String,
+    pub title: String,
+    pub has_title_metadata: bool,
+    pub author: Option<String>,
+    pub version: Option<String>,
+    pub tag_line: Option<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub resource_version: Option<String>,
+    pub last_update: Option<String>,
+    pub size_bytes: u64,
+    pub modified: Option<String>,
+    pub zip_entries: usize,
+    pub category: String,
+    pub state: ModState,
+    pub source_state: SourceState,
+    pub recognized: bool,
+    pub evidence: String,
+}
+
+#[derive(Debug)]
+pub struct InfoJsonKeys {
+    pub path: String,
+    pub keys: Vec<String>,
+    pub value_types: Vec<(String, String)>,
+    pub nested_version_fields: Vec<(String, String)>,
+    pub parsed: bool,
+}
+
+#[derive(Debug)]
+pub struct ArchiveInfoJsonKeys {
+    pub has_mod_info: bool,
+    pub has_vehicle_info: bool,
+    pub has_title: bool,
+    pub has_author: bool,
+    pub has_version: bool,
+    pub files: Vec<InfoJsonKeys>,
+}
+
+#[derive(Debug, Default)]
+struct Metadata {
+    title: Vec<String>,
+    author: Vec<String>,
+    version: Vec<String>,
+    tag_line: Vec<String>,
+    message: Vec<String>,
+    description: Vec<String>,
+    tags: Vec<String>,
+    resource_version: Vec<String>,
+    last_update: Vec<String>,
+    category_title: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ArchiveData {
+    paths: Vec<String>,
+    metadata: Metadata,
+    vehicle_metadata: Metadata,
+    classification_metadata: Metadata,
+    has_mod_info: bool,
+    has_vehicle_info: bool,
+    info_json_keys: Vec<InfoJsonKeys>,
+    recognized: bool,
+    zip_entries: usize,
+}
+
+pub fn state_for(source: SourceState, recognized: bool) -> ModState {
+    ModState::from_source(source, recognized)
+}
+
+pub fn validate_disabled_path(active: &Path, disabled: &Path) -> Result<PathBuf, String> {
+    let active = absolute_normalized(active)?;
+    let disabled = absolute_normalized(disabled)?;
+    if path_eq_ordinal_ignore_case(&active, &disabled)
+        || path_is_within_ordinal_ignore_case(&disabled, &active)
+    {
+        return Err(
+            "A pasta de mods desativados deve ficar fora da pasta ativa e de suas subpastas."
+                .to_owned(),
+        );
+    }
+    if disabled.is_file() {
+        return Err(format!(
+            "O caminho de desativados aponta para um arquivo: {}",
+            disabled.display()
+        ));
+    }
+    Ok(disabled)
+}
+
+fn absolute_normalized(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn path_eq_ordinal_ignore_case(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+}
+
+fn path_is_within_ordinal_ignore_case(path: &Path, parent: &Path) -> bool {
+    path.components().count() > parent.components().count()
+        && path
+            .components()
+            .zip(parent.components())
+            .all(|(left, right)| {
+                left.as_os_str().to_string_lossy().to_lowercase()
+                    == right.as_os_str().to_string_lossy().to_lowercase()
+            })
+}
+
+pub fn candidate_mods_paths(local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = local_app_data.map(|path| path.join("BeamNG.drive")) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    let root_mods = root.join("mods");
+    if root_mods.is_dir() {
+        candidates.push(root_mods);
+    }
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten().filter(|entry| entry.path().is_dir()) {
+            let mods = entry.path().join("mods");
+            if mods.is_dir() {
+                candidates.push(mods);
+            }
+        }
+    }
+    candidates.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+    candidates.dedup_by(|left, right| path_eq_ordinal_ignore_case(left, right));
+    candidates
+}
+
+pub fn inspect_archive(path: &Path) -> Result<(bool, String, String), String> {
+    inspect_archive_inner(path, None)
+}
+
+pub fn inspect_archive_with_metrics(path: &Path) -> (Result<(bool, String, String), String>, u64) {
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let result = inspect_archive_inner(path, Some(Arc::clone(&bytes_read)));
+    (result, bytes_read.load(Ordering::Relaxed))
+}
+
+pub fn inspect_mod(path: &Path) -> Result<ModItem, String> {
+    inspect_mod_for_source(path, SourceState::Active, None)
+}
+
+pub fn inspect_mod_with_source(path: &Path, source_state: SourceState) -> Result<ModItem, String> {
+    inspect_mod_for_source(path, source_state, None)
+}
+
+pub fn inspect_mod_with_metrics(
+    path: &Path,
+    source_state: SourceState,
+) -> (Result<ModItem, String>, u64) {
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let result = inspect_mod_for_source(path, source_state, Some(Arc::clone(&bytes_read)));
+    (result, bytes_read.load(Ordering::Relaxed))
+}
+
+pub fn inspect_info_json_keys(path: &Path) -> Result<ArchiveInfoJsonKeys, String> {
+    let data = read_archive(path, None)?;
+    Ok(ArchiveInfoJsonKeys {
+        has_mod_info: data.has_mod_info,
+        has_vehicle_info: data.has_vehicle_info,
+        has_title: !data.metadata.title.is_empty() || !data.vehicle_metadata.title.is_empty(),
+        has_author: !data.metadata.author.is_empty() || !data.vehicle_metadata.author.is_empty(),
+        has_version: !data.metadata.version.is_empty(),
+        files: data.info_json_keys,
+    })
+}
+
+fn inspect_mod_for_source(
+    path: &Path,
+    source_state: SourceState,
+    bytes_read: Option<Arc<AtomicU64>>,
+) -> Result<ModItem, String> {
+    let data = read_archive(path, bytes_read)?;
+    let base_name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let (category, evidence) = classify(base_name, &data.paths, &data.classification_metadata);
+    let title = first_value(&data.metadata.title)
+        .or_else(|| first_value(&data.vehicle_metadata.title))
+        .unwrap_or_else(|| base_name.to_owned());
+    let author =
+        first_value(&data.metadata.author).or_else(|| first_value(&data.vehicle_metadata.author));
+    let description = first_value(&data.metadata.description)
+        .or_else(|| first_value(&data.vehicle_metadata.description))
+        .unwrap_or_default();
+    let file_metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    Ok(ModItem {
+        path: path.to_path_buf(),
+        subfolder: None,
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        title,
+        has_title_metadata: !data.metadata.title.is_empty()
+            || !data.vehicle_metadata.title.is_empty(),
+        author,
+        version: first_value(&data.metadata.version),
+        tag_line: first_value(&data.metadata.tag_line),
+        description,
+        tags: data.metadata.tags,
+        resource_version: first_value(&data.metadata.resource_version),
+        last_update: first_value(&data.metadata.last_update),
+        size_bytes: file_metadata.len(),
+        modified: file_metadata.modified().ok().map(format_system_time),
+        zip_entries: data.zip_entries,
+        category,
+        state: ModState::from_source(source_state, data.recognized),
+        source_state,
+        recognized: data.recognized,
+        evidence,
+    })
+}
+
+fn first_value(values: &[String]) -> Option<String> {
+    values.first().cloned()
+}
+
+fn format_system_time(time: std::time::SystemTime) -> String {
+    let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return "—".to_owned();
+    };
+    let days = (duration.as_secs() / 86_400) as i64;
+    let seconds = duration.as_secs() % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+fn inspect_archive_inner(
+    path: &Path,
+    bytes_read: Option<Arc<AtomicU64>>,
+) -> Result<(bool, String, String), String> {
+    let data = read_archive(path, bytes_read)?;
+    if !data.recognized {
+        return Ok((
+            false,
+            "-".to_owned(),
+            "Nao tem metadados ou estrutura reconhecivel do BeamNG; nao sera movido.".to_owned(),
+        ));
+    }
+    let (category, evidence) = classify(
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or(""),
+        &data.paths,
+        &data.classification_metadata,
+    );
+    Ok((true, category, evidence))
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: Option<Arc<AtomicU64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let bytes = self.inner.read(buffer)?;
+        if let Some(counter) = &self.bytes_read {
+            counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        Ok(bytes)
+    }
+}
+
+impl<R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+fn read_archive(path: &Path, bytes_read: Option<Arc<AtomicU64>>) -> Result<ArchiveData, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let mut archive = ZipArchive::new(CountingReader {
+        inner: file,
+        bytes_read,
+    })
+    .map_err(|error| error.to_string())?;
+    let mut paths = Vec::new();
+    let mut metadata_names = Vec::new();
+    let mut vehicle_metadata_names = Vec::new();
+    let mut seen_metadata_names = HashSet::new();
+    let mut seen_vehicle_metadata_names = HashSet::new();
+    let mut recognized = false;
+    let mut has_mod_info = false;
+    let mut has_vehicle_info = false;
+    let mut has_vehicle_path = false;
+    let mut vehicle_folders = HashSet::new();
+    for name in archive.file_names() {
+        let entry_path = name.replace('\\', "/");
+        if entry_path.trim().is_empty() {
+            continue;
+        }
+        let normalized = entry_path.to_lowercase();
+        if is_info_json(&normalized)
+            || [
+                "vehicles/",
+                "levels/",
+                "ui/",
+                "art/",
+                "lua/",
+                "gameplay/",
+                "settings/",
+            ]
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+        {
+            recognized = true;
+        }
+        if is_info_json_anywhere(&normalized) {
+            has_mod_info = true;
+            if metadata_names.len() < MAX_INFO_JSON_FILES
+                && seen_metadata_names.insert(name.to_owned())
+            {
+                metadata_names.push(name.to_owned());
+            }
+        }
+        if is_vehicle_info_json(&normalized) {
+            has_vehicle_info = true;
+            if vehicle_metadata_names.len() < MAX_INFO_JSON_FILES
+                && seen_vehicle_metadata_names.insert(name.to_owned())
+            {
+                vehicle_metadata_names.push(name.to_owned());
+            }
+        }
+        if normalized.starts_with("vehicles/") {
+            if !has_vehicle_path {
+                paths.push("vehicles/".to_owned());
+                has_vehicle_path = true;
+            }
+            if let Some(folder) = normalized
+                .split('/')
+                .nth(1)
+                .filter(|folder| !folder.is_empty())
+            {
+                if vehicle_folders.insert(folder.to_owned()) {
+                    paths.push(format!("vehicles/{folder}/_"));
+                }
+            }
+        }
+        if is_classification_path(&normalized) {
+            paths.push(normalized);
+        }
+    }
+
+    let mut metadata = Metadata::default();
+    let mut vehicle_metadata = Metadata::default();
+    let mut classification_metadata = Metadata::default();
+    let mut info_json_keys = Vec::new();
+    let mut info_json_files_read = 0;
+    let mut viable_mod_info = false;
+    for name in metadata_names {
+        if info_json_files_read >= MAX_INFO_JSON_FILES {
+            break;
+        }
+        let normalized = name.replace('\\', "/").to_lowercase();
+        info_json_files_read += 1;
+        let value = read_info_json(&mut archive, &name)?;
+        info_json_keys.push(InfoJsonKeys {
+            path: name.clone(),
+            keys: value
+                .as_ref()
+                .and_then(Value::as_object)
+                .map(|object| object.keys().cloned().collect())
+                .unwrap_or_default(),
+            value_types: value
+                .as_ref()
+                .and_then(Value::as_object)
+                .map(|object| {
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), json_type_name(value).to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            nested_version_fields: value
+                .as_ref()
+                .map(|value| nested_key_paths(value, "version"))
+                .unwrap_or_default(),
+            parsed: value.is_some(),
+        });
+        if let Some(value) = value {
+            if value.is_object() {
+                viable_mod_info = true;
+            }
+            if is_info_json(&normalized) {
+                append_metadata(&value, &mut metadata, true);
+                append_classification_metadata(&value, &mut classification_metadata);
+            } else if is_vehicle_info_json(&normalized) {
+                append_metadata(&value, &mut vehicle_metadata, false);
+            } else {
+                append_classification_metadata(&value, &mut classification_metadata);
+            }
+        }
+    }
+    if !viable_mod_info {
+        for name in vehicle_metadata_names {
+            if info_json_files_read >= MAX_INFO_JSON_FILES {
+                break;
+            }
+            info_json_files_read += 1;
+            let value = read_info_json(&mut archive, &name)?;
+            info_json_keys.push(InfoJsonKeys {
+                path: name.clone(),
+                keys: value
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .map(|object| object.keys().cloned().collect())
+                    .unwrap_or_default(),
+                value_types: value
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .map(|object| {
+                        object
+                            .iter()
+                            .map(|(key, value)| (key.clone(), json_type_name(value).to_owned()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                nested_version_fields: value
+                    .as_ref()
+                    .map(|value| nested_key_paths(value, "version"))
+                    .unwrap_or_default(),
+                parsed: value.is_some(),
+            });
+            if let Some(value) = value {
+                append_metadata(&value, &mut vehicle_metadata, false);
+            }
+        }
+    }
+    Ok(ArchiveData {
+        paths,
+        metadata,
+        vehicle_metadata,
+        classification_metadata,
+        has_mod_info,
+        has_vehicle_info,
+        info_json_keys,
+        recognized,
+        zip_entries: archive.len(),
+    })
+}
+
+fn read_info_json<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<Option<Value>, String> {
+    let entry = archive
+        .by_name(name)
+        .map_err(|error| format!("Falha ao ler entrada ZIP: {error}"))?;
+    if entry.size() > MAX_METADATA_BYTES {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    entry
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| format!("Falha ao ler metadados: {error}"))?;
+    if contents.len() as u64 > MAX_METADATA_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Value>(&contents).ok())
+}
+
+fn is_classification_path(path: &str) -> bool {
+    path.starts_with("ui/")
+        || path.starts_with("lua/ge/extensions/ui/")
+        || path.starts_with("levels/")
+        || path.starts_with("gameplay/missions/")
+        || path.starts_with("lua/vehicle/powertrain/")
+        || path.starts_with("lua/vehicle/extensions/")
+        || path.ends_with(".pc")
+        || path.contains("/art/sound/")
+        || path.starts_with("art/sound/")
+        || [".wav", ".ogg", ".mp3", ".flac"]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+        || path
+            .split('/')
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| matches!(pair, ["postfx", _] | ["shaders", _] | ["reshade", _]))
+}
+
+fn is_info_json(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    parts.len() == 3 && parts[0] == "mod_info" && !parts[1].is_empty() && parts[2] == "info.json"
+}
+
+fn is_info_json_anywhere(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    parts
+        .windows(3)
+        .any(|window| window[0] == "mod_info" && !window[1].is_empty() && window[2] == "info.json")
+}
+
+fn is_vehicle_info_json(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    parts.len() == 3 && parts[0] == "vehicles" && !parts[1].is_empty() && parts[2] == "info.json"
+}
+
+fn json_value<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value
+        .as_object()?
+        .iter()
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "list",
+        Value::Object(_) => "object",
+    }
+}
+
+fn nested_key_paths(value: &Value, target: &str) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut pending = vec![(String::new(), value)];
+    while let Some((parent, current)) = pending.pop() {
+        match current {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    let path = if parent.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{parent}.{key}")
+                    };
+                    if key.eq_ignore_ascii_case(target) {
+                        fields.push((path.clone(), json_type_name(value).to_owned()));
+                    }
+                    pending.push((path, value));
+                }
+            }
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    pending.push((format!("{parent}[{index}]"), value));
+                }
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
+fn append_text(value: &Value, name: &str, output: &mut Vec<String>) {
+    if let Some(field) = json_value(value, name) {
+        if let Value::Array(values) = field {
+            for value in values {
+                append_text_value(value, output);
+            }
+        } else {
+            append_text_value(field, output);
+        }
+    }
+}
+
+fn append_text_value(value: &Value, output: &mut Vec<String>) {
+    if let Some(text) = value_as_text(value) {
+        if !text.trim().is_empty() {
+            output.push(text);
+        }
+    }
+}
+
+fn value_as_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(boolean) => Some(boolean.to_string()),
+        _ => None,
+    }
+}
+
+fn append_metadata(value: &Value, metadata: &mut Metadata, full: bool) {
+    append_text(value, "title", &mut metadata.title);
+    append_text(value, "author", &mut metadata.author);
+    if metadata.author.is_empty() {
+        append_text(value, "username", &mut metadata.author);
+    }
+    append_text(value, "description", &mut metadata.description);
+    if !full {
+        clean_descriptions(&mut metadata.description);
+        return;
+    }
+    append_text(value, "version", &mut metadata.version);
+    if metadata.version.is_empty() {
+        append_text(value, "version_string", &mut metadata.version);
+    }
+    if metadata.version.is_empty() {
+        append_text(value, "current_version_id", &mut metadata.version);
+    }
+    if metadata.version.is_empty() {
+        append_text(value, "resource_version_id", &mut metadata.version);
+    }
+    if metadata.version.is_empty() {
+        append_text(value, "automationversion", &mut metadata.version);
+    }
+    append_text(value, "tag_line", &mut metadata.tag_line);
+    append_text(value, "message", &mut metadata.message);
+    append_text(value, "resource_version", &mut metadata.resource_version);
+    append_text(value, "last_update", &mut metadata.last_update);
+    append_text(value, "category_title", &mut metadata.category_title);
+    if let Some(tags) = json_value(value, "tags") {
+        match tags {
+            Value::String(text) => metadata.tags.extend(
+                text.split([',', ';'])
+                    .map(str::trim)
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_owned),
+            ),
+            Value::Array(values) => metadata.tags.extend(
+                values
+                    .iter()
+                    .filter_map(value_as_text)
+                    .map(|tag| tag.trim().to_owned())
+                    .filter(|tag| !tag.is_empty()),
+            ),
+            _ => {}
+        }
+    }
+    metadata
+        .tags
+        .iter_mut()
+        .for_each(|tag| *tag = tag.trim().to_owned());
+    clean_descriptions(&mut metadata.description);
+}
+
+fn append_classification_metadata(value: &Value, metadata: &mut Metadata) {
+    append_text(value, "title", &mut metadata.title);
+    append_text(value, "tag_line", &mut metadata.tag_line);
+    append_text(value, "message", &mut metadata.message);
+    append_text(value, "category_title", &mut metadata.category_title);
+}
+
+fn clean_descriptions(descriptions: &mut [String]) {
+    for description in descriptions {
+        *description = clean_description(description);
+        if description.chars().count() > 4_000 {
+            *description = description.chars().take(4_000).collect();
+        }
+    }
+}
+
+fn clean_description(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+                tag.push(next);
+            }
+            let tag_name = tag
+                .trim()
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(tag_name.as_str(), "br" | "p" | "div" | "li" | "tr") {
+                output.push('\n');
+            }
+        } else if ch == '[' {
+            let mut tag = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == ']' {
+                    closed = true;
+                    break;
+                }
+                tag.push(next);
+            }
+            if !closed {
+                output.push('[');
+                output.push_str(&tag);
+                break;
+            }
+            let tag_name = tag
+                .trim()
+                .trim_start_matches('/')
+                .split(['=', ' '])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(tag_name.as_str(), "br" | "p" | "div" | "list") {
+                output.push('\n');
+            }
+        } else if ch == '&' {
+            let mut entity = String::new();
+            for next in chars.by_ref() {
+                if next == ';' {
+                    break;
+                }
+                if !next.is_ascii_alphanumeric() && next != '#' {
+                    output.push('&');
+                    output.push_str(&entity);
+                    output.push(next);
+                    entity.clear();
+                    break;
+                }
+                entity.push(next);
+            }
+            if !entity.is_empty() {
+                output.push_str(match entity.as_str() {
+                    "nbsp" => " ",
+                    "amp" => "&",
+                    "lt" => "<",
+                    "gt" => ">",
+                    "quot" => "\"",
+                    "#39" | "apos" => "'",
+                    _ => "",
+                });
+            }
+        } else {
+            output.push(ch);
+        }
+    }
+    let normalized = output.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = Vec::new();
+    for line in normalized.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() {
+            lines.push(line);
+        } else if !lines.is_empty() && lines.last().is_some_and(|last: &String| !last.is_empty()) {
+            lines.push(String::new());
+        }
+    }
+    let mut cleaned = lines.join("\n");
+    while cleaned.ends_with('\n') {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+fn classify(base_name: &str, entry_paths: &[String], metadata: &Metadata) -> (String, String) {
+    let filename = split_camel_case(base_name).replace(['_', '-', '.'], " ");
+    let title = metadata.title.join(" ");
+    let short = format!("{filename} {} {}", title, metadata.tag_line.join(" "));
+    let all = format!(
+        "{short} {} {}",
+        metadata.message.join(" "),
+        metadata.category_title.join(" ")
+    );
+    let paths: Vec<String> = entry_paths.iter().map(|path| path.to_lowercase()).collect();
+    let vehicle_folders: HashSet<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let parts: Vec<_> = path.split('/').collect();
+            if parts.len() >= 3 && parts[0] == "vehicles" {
+                Some(parts[1].to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let has_ui = paths
+        .iter()
+        .any(|path| path.starts_with("ui/") || path.starts_with("lua/ge/extensions/ui/"));
+    let has_levels = paths.iter().any(|path| path.starts_with("levels/"));
+    let has_missions = paths
+        .iter()
+        .any(|path| path.starts_with("gameplay/missions/"));
+    let has_mechanics_code = paths.iter().any(|path| {
+        path.starts_with("lua/vehicle/powertrain/") || path.starts_with("lua/vehicle/extensions/")
+    });
+    let has_graphics = paths.iter().any(|path| {
+        path.split('/')
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| matches!(pair, ["postfx", _] | ["shaders", _] | ["reshade", _]))
+    });
+    let has_sound_files = paths.iter().any(|path| {
+        path.contains("/art/sound/")
+            || path.starts_with("art/sound/")
+            || [".wav", ".ogg", ".mp3", ".flac"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+    });
+    let has_vehicles = paths.iter().any(|path| path.starts_with("vehicles/"));
+    let has_configs = paths.iter().any(|path| path.ends_with(".pc"));
+    let short_lower = short.to_lowercase();
+    let all_lower = all.to_lowercase();
+
+    if has_ui
+        || has_any(
+            &short_lower,
+            &[
+                "ui",
+                "hud",
+                "dashboard",
+                "gauge",
+                "gauges",
+                "mfd",
+                "user interface",
+                "instrument cluster",
+                "cheat menu",
+                "music player",
+                "vehicle customization",
+            ],
+        )
+    {
+        return category(
+            "UI-HUD",
+            "Caminhos ou metadados indicam interface, painel ou HUD.",
+        );
+    }
+    if has_levels
+        || (has_any(
+            &short_lower,
+            &[
+                "map",
+                "maps",
+                "mapa",
+                "mapas",
+                "track",
+                "tracks",
+                "circuit",
+                "circuits",
+                "speedway",
+                "raceway",
+                "rallycross",
+                "terrain",
+                "complex",
+                "motorsports",
+            ],
+        ) && !has_missions
+            && !has_vehicles)
+    {
+        return category(
+            "Mapas",
+            "Encontrados arquivos de nivel ou termos de mapa/pista.",
+        );
+    }
+    if has_missions
+        || has_any(
+            &all_lower,
+            &[
+                "gameplay",
+                "physics",
+                "damage",
+                "puncture",
+                "punctures",
+                "diesel runaway",
+                "tire system",
+                "tyre system",
+                "powertrain builder",
+                "engine building",
+                "vehicle systems simulation",
+                "slot generator",
+                "tow jobs",
+                "tie down",
+                "mission",
+                "missions",
+                "mission pack",
+                "load weight",
+                "global values tuning",
+                "engine breaker",
+                "engine impact fire",
+                "indestructible engines",
+                "overhaul",
+            ],
+        )
+        || (has_mechanics_code
+            && has_any(
+                &all_lower,
+                &["engine", "tire", "tyre", "vehicle", "powertrain", "slot"],
+            ))
+    {
+        return category(
+            "Mecanica-gameplay",
+            "Encontrados scripts, missoes ou termos de mecanica/gameplay.",
+        );
+    }
+    if has_graphics
+        || has_any(
+            &short_lower,
+            &[
+                "graphic",
+                "graphics",
+                "visual",
+                "visuals",
+                "reshade",
+                "shader",
+                "shaders",
+                "postfx",
+                "post fx",
+                "pp filter",
+                "skybox",
+                "weather",
+                "volumetric smoke",
+                "lighting",
+            ],
+        )
+    {
+        return category(
+            "Graficos",
+            "Encontrados caminhos ou metadados de efeitos graficos.",
+        );
+    }
+    if has_any(
+        &all_lower,
+        &[
+            "sound pack",
+            "audio pack",
+            "sound mod",
+            "audio mod",
+            "improved sound",
+            "improved sounds",
+        ],
+    ) {
+        return category("Sons", "Metadados identificam um pacote de som.");
+    }
+    if has_vehicles && has_configs {
+        return category(
+            "Configs e carrocerias",
+            "Encontrados arquivos .pc de configuracao de veiculo.",
+        );
+    }
+    if !has_vehicles
+        && (has_sound_files
+            || has_any(
+                &short_lower,
+                &["sound", "sounds", "audio", "sound effect", "sound effects"],
+            ))
+    {
+        return category("Sons", "Encontrados arquivos ou metadados de audio.");
+    }
+    if has_any(
+        &all_lower,
+        &[
+            "part",
+            "parts",
+            "component",
+            "components",
+            "engine",
+            "engines",
+            "powertrain",
+            "powertrains",
+            "turbo",
+            "tire",
+            "tires",
+            "tyre",
+            "tyres",
+            "wheel",
+            "wheels",
+            "suspension",
+            "suspensions",
+            "brake",
+            "brakes",
+            "bumper",
+            "bumpers",
+            "hood",
+            "hoods",
+            "carbon fiber",
+            "body kit",
+            "body kits",
+            "interior",
+            "interiors",
+            "exhaust",
+            "exhausts",
+            "swap",
+            "swaps",
+            "tuning",
+            "upgrade",
+            "upgrades",
+            "performance",
+            "customization parts",
+            "headlight",
+            "headlights",
+        ],
+    ) && (has_vehicles
+        || has_any(
+            &all_lower,
+            &[
+                "part",
+                "parts",
+                "component",
+                "components",
+                "engine",
+                "engines",
+                "powertrain",
+                "turbo",
+                "tire",
+                "tires",
+                "tyre",
+                "tyres",
+                "wheel",
+                "wheels",
+            ],
+        ))
+    {
+        return category(
+            "Pecas e upgrades",
+            "Metadados ou arquivos indicam pecas, motores ou upgrades.",
+        );
+    }
+    if has_vehicles {
+        if has_any(
+            &all_lower,
+            &[
+                "config",
+                "configs",
+                "configuration",
+                "configurations",
+                "variant",
+                "variants",
+                "body style",
+                "body styles",
+                "body variant",
+                "body variants",
+                "expansion pack",
+                "add on",
+                "add-on",
+                "addon",
+                "addons",
+                "skin",
+                "skins",
+                "livery",
+                "liveries",
+                "collection",
+            ],
+        ) || has_configs
+        {
+            return category(
+                "Configs e carrocerias",
+                "Arquivos de veiculo acompanhados de configuracoes ou variantes.",
+            );
+        }
+        let normalized_name = normalize_ascii(base_name);
+        let normalized_title = normalize_ascii(&title);
+        let folder_match = vehicle_folders.iter().any(|folder| {
+            let folder = normalize_ascii(folder);
+            folder.len() >= 4
+                && ((normalized_name.len() >= 4
+                    && (normalized_name.contains(&folder) || folder.contains(&normalized_name)))
+                    || (normalized_title.len() >= 4
+                        && (normalized_title.contains(&folder)
+                            || folder.contains(&normalized_title))))
+        });
+        if has_new_vehicle_phrase(&all_lower) || folder_match {
+            return category(
+                "Veiculos completos",
+                "Arquivos de veiculo correspondem ao nome ou a descricao do ZIP.",
+            );
+        }
+        return category(
+            "Outros",
+            "Ha arquivos de veiculo, mas nao da para distinguir um veiculo completo de um complemento.",
+        );
+    }
+    category(
+        "Outros",
+        "Metadados e caminhos internos nao deram evidencia suficiente.",
+    )
+}
+
+fn category(name: &str, evidence: &str) -> (String, String) {
+    (name.to_owned(), evidence.to_owned())
+}
+
+fn split_camel_case(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut output = String::new();
+    for (index, current) in chars.iter().enumerate() {
+        if index > 0
+            && current.is_ascii_uppercase()
+            && (chars[index - 1].is_ascii_lowercase() || chars[index - 1].is_ascii_digit())
+        {
+            output.push(' ');
+        }
+        output.push(*current);
+    }
+    output
+}
+
+fn normalize_ascii(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn has_any(text: &str, phrases: &[&str]) -> bool {
+    let text_words = words(text);
+    phrases.iter().any(|phrase| {
+        let phrase_words = words(phrase);
+        !phrase_words.is_empty()
+            && text_words
+                .windows(phrase_words.len())
+                .any(|window| window == phrase_words.as_slice())
+    })
+}
+
+fn has_new_vehicle_phrase(text: &str) -> bool {
+    if has_any(
+        text,
+        &[
+            "new vehicle",
+            "new car",
+            "complete vehicle",
+            "standalone vehicle",
+            "vehicle mod",
+            "car mod",
+        ],
+    ) {
+        return true;
+    }
+    let tokens = words(text);
+    tokens.iter().enumerate().any(|(index, token)| {
+        if token != "add" && token != "adds" {
+            return false;
+        }
+        let mut next = index + 1;
+        if tokens.get(next).is_some_and(|word| word == "a") {
+            next += 1;
+        }
+        if tokens.get(next).is_some_and(|word| word == "new") {
+            next += 1;
+        }
+        tokens
+            .get(next)
+            .is_some_and(|word| matches!(word.as_str(), "car" | "vehicle" | "truck"))
+    })
+}
+
+pub fn find_conflicts(items: &[ModItem], target: SourceState) -> HashSet<PathBuf> {
+    let mut destinations: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for item in items
+        .iter()
+        .filter(|item| item.recognized && item.source_state != target)
+    {
+        let name_key = format!(
+            "{}/{}",
+            item.subfolder.as_deref().unwrap_or("").to_lowercase(),
+            item.name.to_lowercase()
+        );
+        destinations
+            .entry(name_key)
+            .or_default()
+            .push(item.path.clone());
+    }
+    destinations
+        .into_values()
+        .filter(|paths| paths.len() > 1)
+        .flatten()
+        .collect()
+}
+
+pub fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "O destino nao possui uma pasta pai valida.".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut input = File::open(source).map_err(|error| error.to_string())?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "O destino ja existe; para evitar sobrescrita, o arquivo foi ignorado.".to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+    let copy_result = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .map_err(|error| error.to_string());
+    if let Err(error) = copy_result {
+        drop(output);
+        std::fs::remove_file(destination)
+            .map_err(|cleanup| format!("{error}; falha ao limpar destino parcial: {cleanup}"))?;
+        return Err(error);
+    }
+    drop(output);
+    std::fs::remove_file(source).map_err(|error| {
+        format!(
+            "O destino foi copiado sem sobrescrita, mas nao foi possivel remover a origem: {error}"
+        )
+    })
+}
+
+pub fn move_recognized_mod(source: &Path, destination: &Path) -> Result<(), String> {
+    if !source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+    {
+        return Err("Somente arquivos .zip reconhecidos podem ser movidos.".to_owned());
+    }
+    if !inspect_archive(source)?.0 {
+        return Err("O ZIP deixou de ser reconhecido; o arquivo nao foi movido.".to_owned());
+    }
+    move_without_overwrite(source, destination)
+}
+
+pub fn ensure_game_not_running(
+    is_running: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    match is_running()? {
+        true => Err(
+            "BeamNG.drive.x64.exe esta em execucao; feche o jogo antes de mover arquivos."
+                .to_owned(),
+        ),
+        false => Ok(()),
+    }
+}
+
+pub fn execute_moves(
+    moves: &[(PathBuf, PathBuf)],
+    what_if: bool,
+    is_running: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    if what_if {
+        return Ok(());
+    }
+    ensure_game_not_running(is_running)?;
+
+    let mut destinations = HashSet::new();
+    for (source, destination) in moves {
+        if !source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        {
+            return Err("Somente arquivos .zip reconhecidos podem ser movidos.".to_owned());
+        }
+        if !inspect_archive(source)?.0 {
+            return Err(format!(
+                "O ZIP deixou de ser reconhecido; o arquivo nao foi movido: {}",
+                source.display()
+            ));
+        }
+        let destination_key = destination.to_string_lossy().to_lowercase();
+        if !destinations.insert(destination_key) {
+            return Err("Conflito entre selecionados; nenhuma movimentacao foi feita.".to_owned());
+        }
+        if destination.exists() {
+            return Err(format!(
+                "O destino ja existe; nenhuma movimentacao foi feita: {}",
+                destination.display()
+            ));
+        }
+    }
+
+    for (source, destination) in moves {
+        move_without_overwrite(source, destination)?;
+    }
+    Ok(())
+}
+
+pub fn destination_path(
+    root: &Path,
+    subfolder: Option<&str>,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let mut destination = root.to_path_buf();
+    if let Some(subfolder) = subfolder {
+        let mut components = Path::new(subfolder).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            return Err("Nome de subpasta invalido.".to_owned());
+        }
+        destination.push(subfolder);
+    }
+    let mut name_components = Path::new(name).components();
+    if !matches!(name_components.next(), Some(Component::Normal(_)))
+        || name_components.next().is_some()
+    {
+        return Err("Nome de arquivo invalido.".to_owned());
+    }
+    destination.push(name);
+    Ok(destination)
+}
+
+pub fn create_zip(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), String> {
+    let file = File::create(path).map_err(|error| error.to_string())?;
+    let mut writer = zip::ZipWriter::new(file);
+    for (name, contents) in entries {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .map_err(|error| error.to_string())?;
+        writer
+            .write_all(contents)
+            .map_err(|error| error.to_string())?;
+    }
+    writer.finish().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "beamng-mods-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("temporary directory");
+        path
+    }
+
+    fn item(name: &str, path: &str, source: SourceState) -> ModItem {
+        ModItem {
+            path: PathBuf::from(path),
+            subfolder: None,
+            name: name.to_owned(),
+            title: name.trim_end_matches(".zip").to_owned(),
+            has_title_metadata: false,
+            author: None,
+            version: None,
+            tag_line: None,
+            description: String::new(),
+            tags: Vec::new(),
+            resource_version: None,
+            last_update: None,
+            size_bytes: 0,
+            modified: None,
+            zip_entries: 0,
+            category: "Outros".to_owned(),
+            state: ModState::from_source(source, true),
+            source_state: source,
+            recognized: true,
+            evidence: String::new(),
+        }
+    }
+
+    #[test]
+    fn recognizes_beamng_zip_and_rejects_unrelated_or_invalid_zip() {
+        let root = temp_dir();
+        let recognized = root.join("vehicle.zip");
+        create_zip(&recognized, &[("vehicles/car/info.json", b"{}")]).expect("zip");
+        assert!(inspect_archive(&recognized).expect("inspect").0);
+
+        let unrelated = root.join("other.zip");
+        create_zip(&unrelated, &[("readme.txt", b"not a mod")]).expect("zip");
+        assert!(!inspect_archive(&unrelated).expect("inspect").0);
+
+        let invalid = root.join("invalid.zip");
+        std::fs::write(&invalid, b"not zip").expect("write");
+        assert!(inspect_archive(&invalid).is_err());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn archive_inspection_preserves_vehicle_config_classification() {
+        let root = temp_dir();
+        let archive = root.join("vehicle-config.zip");
+        create_zip(
+            &archive,
+            &[
+                ("vehicles/roadster/main.dae", b""),
+                ("vehicles/roadster/configs/roadster.pc", b"{}"),
+                ("mod_info/roadster/info.json", br#"{"title":"Roadster"}"#),
+                ("unrelated/readme.txt", b"ignored"),
+            ],
+        )
+        .expect("zip");
+
+        let (recognized, category, _) = inspect_archive(&archive).expect("inspect");
+        assert!(recognized);
+        assert_eq!(category, "Configs e carrocerias");
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_mod_info_case_insensitively_and_supports_string_or_list_tags() {
+        let root = temp_dir();
+        let archive = root.join("metadata.zip");
+        create_zip(
+            &archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"TITLE":"A Mod","Author":"Maker","VERSION":"1.2","TAG_LINE":"Short","DESCRIPTION":"First<br>Second","TAGS":["cars","classic"],"RESOURCE_VERSION":42,"LAST_UPDATE":"2024-02-01"}"#,
+            )],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.title, "A Mod");
+        assert_eq!(info.author.as_deref(), Some("Maker"));
+        assert_eq!(info.version.as_deref(), Some("1.2"));
+        assert_eq!(info.tag_line.as_deref(), Some("Short"));
+        assert_eq!(info.description, "First\nSecond");
+        assert_eq!(info.tags, ["cars", "classic"]);
+        assert_eq!(info.resource_version.as_deref(), Some("42"));
+        assert_eq!(info.last_update.as_deref(), Some("2024-02-01"));
+        assert_eq!(info.zip_entries, 1);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_metadata_fields_from_case_insensitive_list_values() {
+        let root = temp_dir();
+        let archive = root.join("metadata-list.zip");
+        create_zip(
+            &archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"TITLE":["List title",12],"AUTHOR":["Maker",7],"VERSION":[3,"4.0"]}"#,
+            )],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.title, "List title");
+        assert_eq!(info.author.as_deref(), Some("Maker"));
+        assert_eq!(info.version.as_deref(), Some("3"));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reports_paths_and_top_level_keys_for_info_json_files_read() {
+        let root = temp_dir();
+        let archive = root.join("info-keys.zip");
+        create_zip(
+            &archive,
+            &[
+                (
+                    "mod_info/test/info.json",
+                    br#"{"title":"Test","nested":{"version":"1"}}"#,
+                ),
+                ("vehicles/car/info.json", br#"{"author":"Maker"}"#),
+            ],
+        )
+        .expect("zip");
+
+        let keys = inspect_info_json_keys(&archive).expect("inspect keys");
+        assert!(keys.has_mod_info);
+        assert!(keys.has_vehicle_info);
+        assert!(keys.has_title);
+        assert!(!keys.has_author);
+        assert!(!keys.has_version);
+        assert_eq!(keys.files.len(), 1);
+        assert_eq!(keys.files[0].path, "mod_info/test/info.json");
+        assert_eq!(keys.files[0].keys, ["nested", "title"]);
+        assert_eq!(
+            keys.files[0].nested_version_fields,
+            [("nested.version".to_owned(), "string".to_owned())]
+        );
+        assert!(keys.files[0].parsed);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_numeric_version_metadata() {
+        let root = temp_dir();
+        let archive = root.join("numeric-version.zip");
+        create_zip(
+            &archive,
+            &[("mod_info/test/info.json", br#"{"VERSION":2}"#)],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.version.as_deref(), Some("2"));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_observed_version_and_author_key_variations() {
+        let root = temp_dir();
+        let archive = root.join("observed-keys.zip");
+        create_zip(
+            &archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"USERNAME":"Maker","VERSION_STRING":"1.5","CURRENT_VERSION_ID":42}"#,
+            )],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.author.as_deref(), Some("Maker"));
+        assert_eq!(info.version.as_deref(), Some("1.5"));
+
+        let numeric_version_archive = root.join("numeric-version-ids.zip");
+        create_zip(
+            &numeric_version_archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"RESOURCE_VERSION_ID":7,"AUTOMATIONVERSION":3}"#,
+            )],
+        )
+        .expect("zip");
+
+        let numeric_info = inspect_mod(&numeric_version_archive).expect("inspect");
+        assert_eq!(numeric_info.version.as_deref(), Some("7"));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn parses_string_tags_and_cleans_bbcode_html_and_newlines() {
+        let root = temp_dir();
+        let archive = root.join("string-tags.zip");
+        create_zip(
+            &archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"tags":"racing, classic","description":"[b]Bold[/b]\r\nLine&nbsp;two<p>Last</p>"}"#,
+            )],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.tags, ["racing", "classic"]);
+        assert_eq!(info.description, "Bold\nLine two\nLast");
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn truncates_cleaned_descriptions_at_four_thousand_characters() {
+        let root = temp_dir();
+        let archive = root.join("long-description.zip");
+        let description = "x".repeat(4_100);
+        let json = serde_json::json!({"description": description}).to_string();
+        create_zip(&archive, &[("mod_info/test/info.json", json.as_bytes())]).expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.description.chars().count(), 4_000);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn uses_filename_as_title_and_ignores_invalid_or_oversized_info() {
+        let root = temp_dir();
+        let archive = root.join("fallback-name.zip");
+        let oversized = vec![b' '; MAX_METADATA_BYTES as usize + 1];
+        create_zip(
+            &archive,
+            &[
+                ("mod_info/bad/info.json", b"{invalid"),
+                ("mod_info/large/info.json", &oversized),
+                ("vehicles/car/main.dae", b""),
+            ],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("recognized item remains valid");
+        assert!(info.recognized);
+        assert_eq!(info.title, "fallback-name");
+        assert!(!info.has_title_metadata);
+        assert_eq!(info.author, None);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_vehicle_info_as_limited_fallback() {
+        let root = temp_dir();
+        let archive = root.join("vehicle-fallback.zip");
+        create_zip(
+            &archive,
+            &[
+                (
+                    "vehicles/roadster/info.json",
+                    br#"{"title":"Roadster","author":"Builder","description":"[i]A car[/i]","version":"ignored"}"#,
+                ),
+                ("vehicles/roadster/main.dae", b""),
+            ],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.title, "Roadster");
+        assert!(info.has_title_metadata);
+        assert_eq!(info.author.as_deref(), Some("Builder"));
+        assert_eq!(info.description, "A car");
+        assert_eq!(info.version, None);
+        assert_eq!(info.category, "Outros");
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn limits_all_info_json_reads_and_only_uses_vehicle_metadata_as_fallback() {
+        let root = temp_dir();
+        let archive = root.join("bounded-vehicle-fallback.zip");
+        create_zip(
+            &archive,
+            &[
+                ("mod_info/bad1/info.json", b"{invalid"),
+                ("mod_info/bad2/info.json", b"{invalid"),
+                ("mod_info/bad3/info.json", b"{invalid"),
+                ("mod_info/bad4/info.json", b"{invalid"),
+                (
+                    "vehicles/first/info.json",
+                    br#"{"description":"Fallback description"}"#,
+                ),
+                (
+                    "vehicles/second/info.json",
+                    br#"{"title":"Must not be read"}"#,
+                ),
+                ("vehicles/first/main.dae", b""),
+            ],
+        )
+        .expect("zip");
+
+        let info = inspect_mod(&archive).expect("inspect");
+        assert_eq!(info.title, "bounded-vehicle-fallback");
+        assert_eq!(info.description, "Fallback description");
+        assert_eq!(info.category, "Outros");
+
+        let viable_archive = root.join("viable-mod-info.zip");
+        create_zip(
+            &viable_archive,
+            &[
+                ("mod_info/test/info.json", b"{}"),
+                ("vehicles/car/info.json", br#"{"title":"Vehicle title"}"#),
+                ("vehicles/car/main.dae", b""),
+            ],
+        )
+        .expect("zip");
+        let viable_info = inspect_mod(&viable_archive).expect("inspect");
+        assert_eq!(viable_info.title, "viable-mod-info");
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn classifies_map_and_vehicle_by_path_and_name() {
+        let metadata = Metadata::default();
+        let (map, _) = classify(
+            "MyMap",
+            &["levels/test/main.level.json".to_owned()],
+            &metadata,
+        );
+        assert_eq!(map, "Mapas");
+        let (vehicle, _) = classify(
+            "Complete Vehicle",
+            &["vehicles/roadster/info.json".to_owned()],
+            &metadata,
+        );
+        assert_eq!(vehicle, "Veiculos completos");
+    }
+
+    #[test]
+    fn calculates_recognized_and_ignored_states() {
+        assert_eq!(state_for(SourceState::Active, true), ModState::Active);
+        assert_eq!(state_for(SourceState::Disabled, true), ModState::Disabled);
+        assert_eq!(state_for(SourceState::Active, false), ModState::Ignored);
+    }
+
+    #[test]
+    fn detects_duplicate_names_selected_for_same_target() {
+        let items = vec![
+            item("same.zip", "disabled/same.zip", SourceState::Disabled),
+            item("same.zip", "disabled-copy/same.zip", SourceState::Disabled),
+            item("other.zip", "disabled/other.zip", SourceState::Disabled),
+        ];
+        let conflicts = find_conflicts(&items, SourceState::Active);
+        assert_eq!(conflicts.len(), 2);
+        assert!(!conflicts.contains(Path::new("disabled/other.zip")));
+    }
+
+    #[test]
+    fn same_filename_in_distinct_subfolders_is_not_a_move_conflict() {
+        let mut first = item("same.zip", "disabled/one/same.zip", SourceState::Disabled);
+        first.subfolder = Some("one".to_owned());
+        let mut second = item("same.zip", "disabled/two/same.zip", SourceState::Disabled);
+        second.subfolder = Some("two".to_owned());
+        assert!(find_conflicts(&[first, second], SourceState::Active).is_empty());
+    }
+
+    #[test]
+    fn rejects_disabled_folder_inside_active_tree_case_insensitively() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        std::fs::create_dir_all(&active).expect("active");
+        assert!(validate_disabled_path(&active, &active.join("archive")).is_err());
+        assert!(validate_disabled_path(&active, &root.join("MODS").join("archive")).is_err());
+        assert!(validate_disabled_path(&active, &active).is_err());
+        assert!(validate_disabled_path(&active, &root.join("mods-disabled")).is_ok());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn never_overwrites_an_existing_destination() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("destination.zip");
+        std::fs::write(&source, b"source").expect("source");
+        std::fs::write(&destination, b"existing").expect("destination");
+        assert!(move_without_overwrite(&source, &destination).is_err());
+        assert_eq!(std::fs::read(&source).expect("source read"), b"source");
+        assert_eq!(
+            std::fs::read(&destination).expect("destination read"),
+            b"existing"
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn deactivating_and_reactivating_preserves_subfolder() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        let disabled = root.join("mods-desativados");
+        let source_folder = active.join("Configs e carrocerias");
+        std::fs::create_dir_all(&source_folder).expect("active subfolder");
+        let source = source_folder.join("config.zip");
+        create_zip(&source, &[("vehicles/car/config.pc", b"config")]).expect("zip");
+
+        let disabled_path =
+            destination_path(&disabled, Some("Configs e carrocerias"), "config.zip")
+                .expect("disabled destination");
+        execute_moves(&[(source.clone(), disabled_path.clone())], false, || {
+            Ok(false)
+        })
+        .expect("deactivate");
+        assert!(!source.exists());
+        assert!(disabled_path.exists());
+
+        let active_path = destination_path(&active, Some("Configs e carrocerias"), "config.zip")
+            .expect("active destination");
+        execute_moves(
+            &[(disabled_path.clone(), active_path.clone())],
+            false,
+            || Ok(false),
+        )
+        .expect("activate");
+        assert!(!disabled_path.exists());
+        assert!(active_path.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn root_mods_deactivate_to_disabled_root_and_reactivate_to_active_root() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        let disabled = root.join("mods-desativados");
+        std::fs::create_dir_all(&active).expect("active");
+        let source = active.join("root.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"")]).expect("zip");
+        let disabled_path = destination_path(&disabled, None, "root.zip").expect("destination");
+        execute_moves(&[(source.clone(), disabled_path.clone())], false, || {
+            Ok(false)
+        })
+        .expect("deactivate");
+        let active_path = destination_path(&active, None, "root.zip").expect("destination");
+        execute_moves(
+            &[(disabled_path.clone(), active_path.clone())],
+            false,
+            || Ok(false),
+        )
+        .expect("activate");
+        assert!(active_path.exists());
+        assert!(!disabled_path.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn what_if_does_not_create_destination_or_move_source() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("new-folder").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"")]).expect("zip");
+        execute_moves(&[(source.clone(), destination.clone())], true, || {
+            panic!("what-if must not check whether the game is running")
+        })
+        .expect("what-if");
+        assert!(source.exists());
+        assert!(!destination.parent().expect("parent").exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn destination_conflict_aborts_the_whole_batch_without_overwriting() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("existing.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"")]).expect("zip");
+        std::fs::write(&destination, b"preserve").expect("existing destination");
+        assert!(
+            execute_moves(&[(source.clone(), destination.clone())], false, || Ok(
+                false
+            ))
+            .is_err()
+        );
+        assert!(source.exists());
+        assert_eq!(
+            std::fs::read(destination).expect("read destination"),
+            b"preserve"
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn selected_destination_conflict_aborts_without_partial_moves() {
+        let root = temp_dir();
+        let source_one = root.join("one.zip");
+        let source_two = root.join("two.zip");
+        let destination = root.join("target.zip");
+        create_zip(&source_one, &[("vehicles/car/one.dae", b"")]).expect("first zip");
+        create_zip(&source_two, &[("vehicles/car/two.dae", b"")]).expect("second zip");
+        assert!(execute_moves(
+            &[
+                (source_one.clone(), destination.clone()),
+                (source_two.clone(), destination.clone()),
+            ],
+            false,
+            || Ok(false)
+        )
+        .is_err());
+        assert!(source_one.exists());
+        assert!(source_two.exists());
+        assert!(!destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn running_game_blocks_all_moves() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("new-folder").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"")]).expect("zip");
+        let error = execute_moves(&[(source.clone(), destination.clone())], false, || Ok(true))
+            .expect_err("running game blocks movement");
+        assert!(error.contains("BeamNG.drive.x64.exe"));
+        assert!(source.exists());
+        assert!(!destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn rejects_paths_that_escape_the_destination_root() {
+        let root = Path::new("mods");
+        assert!(destination_path(root, Some(".."), "mod.zip").is_err());
+        assert!(destination_path(root, None, "../mod.zip").is_err());
+    }
+}

@@ -1,0 +1,162 @@
+# Gerenciador de mods do BeamNG.drive
+
+Gerenciador em PowerShell para escolher quais mods `.zip` ficam na pasta ativa do BeamNG.drive. Os ZIPs ativos ficam diretamente na pasta `mods`; os desativados ficam, por padrão, em uma pasta irmã chamada `mods-desativados`.
+
+## Requisitos
+
+- Windows com PowerShell 5.1 ou mais recente.
+- Nenhum módulo ou pacote externo.
+
+## Executar e escolher a pasta
+
+Informe a pasta `mods` que o jogo usa:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' -ModsPath 'E:\Beamng Drive Configs\current\mods'
+```
+
+O caminho de desativados padrão será `E:\Beamng Drive Configs\current\mods-desativados`. Para escolher outro destino, use `-DisabledPath`:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' `
+  -ModsPath 'E:\Beamng Drive Configs\current\mods' `
+  -DisabledPath 'E:\BeamNG Mods arquivados'
+```
+
+Sem `-ModsPath`, o script procura em `%LOCALAPPDATA%\BeamNG.drive`. Se houver várias pastas candidatas, mostra uma lista para você escolher; se não encontrar nenhuma, pede o caminho. A pasta informada deve ser a pasta ativa configurada para o seu jogo.
+
+## Interface grafica
+
+Inicie a janela com `-Gui`:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' `
+  -ModsPath 'E:\Beamng Drive Configs\current\mods' `
+  -Gui
+```
+
+No Windows PowerShell, a sessao normalmente ja e STA. Se o script avisar que a sessao nao e STA, inicie uma janela STA explicitamente:
+
+```powershell
+powershell.exe -STA -NoProfile -File '.\organizar-mods-beamng.ps1' `
+  -ModsPath 'E:\Beamng Drive Configs\current\mods' `
+  -Gui
+```
+
+A GUI permite filtrar por categoria e estado, buscar pelo nome do ZIP, marcar mods individualmente e selecionar ou desmarcar todos os itens visiveis. Os botoes de ativar/desativar usam a mesma previa de origem, destino e conflitos do menu de terminal. Para mover, digite exatamente `SIM`; com `-WhatIf`, a GUI mostra a simulacao sem mover arquivos nem pedir essa confirmacao.
+
+A interface usa Segoe UI 9,5 em uma janela clara, com busca e filtros em uma unica barra superior e a grade preenchendo o espaco restante. O estado aparece colorido: verde para **Ativo**, cinza para **Desativado**, ambar para **Em subpasta (revisar)** e vermelho para **Ignorado**. ZIPs de mesmo nome encontrados nas pastas ativa e desativada recebem destaque ambar claro e a dica “Mesmo nome existe na outra pasta”. A barra inferior mostra a quantidade de itens visiveis e selecionados e, em `-WhatIf`, informa que nenhuma alteracao sera feita.
+
+As miniaturas sao lidas em memoria diretamente dos ZIPs, sem extracao ou execucao, priorizando `mod_info/*/icon.*`. Quando nao ha uma imagem suportada ou a imagem e invalida, a lista mostra um placeholder `MOD`. Nenhuma imagem e buscada na internet.
+
+Para conferir a previa sem mover arquivos, use `-WhatIf` junto com `-Gui`:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' `
+  -ModsPath 'E:\Beamng Drive Configs\current\mods' `
+  -Gui `
+  -WhatIf
+```
+
+O placeholder e gerado localmente; ele nao e baixado nem extraido de outro arquivo.
+
+Para continuar usando a alternativa de terminal, execute o script sem `-Gui`:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' -ModsPath 'E:\Beamng Drive Configs\current\mods'
+```
+
+Se a política local bloquear scripts, a permissão pode ser concedida somente à janela atual do PowerShell:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
+```
+
+## Menu
+
+O menu lista os ZIPs reconhecidos com número, nome, estado e categoria:
+
+- **Ativo**: ZIP diretamente na pasta `mods`.
+- **Desativado**: ZIP diretamente na pasta `mods-desativados`.
+- **Em subpasta (revisar)**: ZIP encontrado em uma pasta de categorias dentro de `mods`. O script não presume que esteja ativo e só o move se você selecionar uma ação.
+- **Ignorado**: ZIP inválido, bloqueado ou sem estrutura reconhecível de mod do BeamNG; nunca é movido.
+
+Escolha ativar/desativar seleções ou aplicar a ação a todos os itens elegíveis. Para selecionar vários, informe números, vírgulas e intervalos, por exemplo `1,3,5-7`. A prévia mostra origem, destino e conflitos antes de qualquer movimentação. Para prosseguir, digite exatamente `SIM`; qualquer outra resposta cancela.
+
+## Exemplos
+
+Simular a ativação dos mods selecionados:
+
+```powershell
+& '.\organizar-mods-beamng.ps1' -ModsPath 'E:\Beamng Drive Configs\current\mods' -WhatIf
+```
+
+No menu, escolha **Ativar mod(s) selecionado(s)**, selecione os números e revise as linhas `WHATIF`. A simulação não cria pastas, não move arquivos e não pede a confirmação `SIM`.
+
+Para ativar todos os desativados e itens que estão em subpastas, escolha a opção 3 e confirme `SIM`. Para desativar todos os ZIPs ativos na raiz, escolha a opção 4 e confirme `SIM`. Essas opções também podem ser simuladas com `-WhatIf`.
+
+## Segurança, comportamento e limitações
+
+- Só são elegíveis arquivos `.zip` com metadados `mod_info/*/info.json` ou caminhos internos reconhecíveis do BeamNG, como `vehicles/`, `levels/`, `ui/`, `art/`, `lua/`, `gameplay/` e `settings/`.
+- O conteúdo dos ZIPs é inspecionado sem extração e sem execução. No máximo cinco arquivos `info.json` por ZIP são lidos; metadados acima de 1 MiB são ignorados.
+- O script considera ativo apenas um ZIP diretamente na pasta `mods` informada. ZIPs em subpastas de categorias aparecem como “Em subpasta (revisar)”. Outras subpastas não são percorridas.
+- A suposição operacional é que a pasta `mods` informada é a pasta ativa do jogo e que os ZIPs mantidos diretamente nela são os selecionados para carregamento. O script não altera configurações do BeamNG e não verifica como cada versão carrega conteúdo de subpastas; confirme o caminho ativo no jogo.
+- O armazenamento de desativados fica fora da pasta ativa, por padrão ao lado dela. Pode ser definido com `-DisabledPath`, mas não pode ficar dentro da pasta ativa.
+- O script nunca usa `-Force` para mover. Se um destino já existir, ou se vários itens selecionados disputarem o mesmo nome de destino, todos os envolvidos são deixados intactos e o conflito aparece na prévia.
+- Erros de leitura e movimentação são avisados individualmente; outros mods podem continuar sendo processados. Nada além dos ZIPs reconhecidos selecionados é movido.
+- O jogo não é iniciado automaticamente. O script não extrai arquivos nem os exclui permanentemente; ele só move ZIPs reconhecidos entre a pasta ativa, o armazenamento desativado e as subpastas legadas quando você confirma.
+
+## Versao compilada em Rust
+
+A alternativa Rust fica em `rust\beamng-mods`. O script PowerShell continua intacto e serve como especificacao de referencia.
+
+### Requisitos e compilacao
+
+- Windows 10 ou mais recente.
+- Rust e Cargo instalados.
+- As crates declaradas no projeto devem estar disponiveis localmente. O programa nao acessa a rede nem baixa conteudo.
+
+Na raiz do projeto:
+
+```powershell
+cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml
+```
+
+O executavel sera `.\rust\beamng-mods\target\release\beamng-mods.exe`.
+
+### Uso
+
+```powershell
+& '.\rust\beamng-mods\target\release\beamng-mods.exe' `
+  --mods-path 'E:\Beamng Drive Configs\current\mods'
+```
+
+Argumentos opcionais:
+
+```text
+--mods-path CAMINHO       Pasta ativa; sem esta opcao, procura em %LOCALAPPDATA%\BeamNG.drive
+--disabled-path CAMINHO   Pasta de desativados; por padrao, mods-desativados ao lado da ativa
+--what-if                 Mostra a previa sem criar pastas, mover arquivos ou pedir confirmacao
+--timing                  Emite tempos de inicializacao e varredura em stderr
+--dump-keys               Imprime em stdout JSON Lines com ZIPs, caminhos info.json lidos e chaves de primeiro nivel
+```
+
+Sem `--mods-path`, um candidato encontrado abre diretamente; havendo varios, a GUI permite escolher. Sem candidatos, use **Escolher pasta...**. A versao Rust nao tem menu de terminal interativo. O catalogo aparece incrementalmente enquanto leitura e classificacao rodam em threads separadas, usando até o paralelismo disponível do sistema. Miniaturas PNG/JPEG sao lidas em memoria e decodificadas sob demanda, sem extração ou execução, com cache durante a sessão. A lista usa miniaturas 40×40; ao selecionar uma linha, o painel de detalhes pode exibir a imagem em tamanho maior. `--timing` informa em `stderr` os tempos ate a primeira janela e a primeira linha, a duracao completa, quantidade de ZIPs, threads utilizadas, bytes lidos e os cinco ZIPs mais lentos; sem essa opcao, nao ha saida de metricas. `--dump-keys` exige `--mods-path`, nao abre a GUI e imprime um objeto JSON por ZIP em `stdout`, incluindo se ha `mod_info/*/info.json`, `vehicles/*/info.json`, se titulo/autor/versao estao ausentes e os caminhos/chaves dos arquivos efetivamente lidos (respeitado o limite de cinco entradas e 1 MiB), além do tipo dos valores de primeiro nivel e dos caminhos de `version` aninhados; nao imprime valores dos metadados. Para mover, revise origem, destino e conflitos e digite exatamente `SIM`; se houver conflito no lote, nada e movido.
+
+A lista mostra título (com o nome do ZIP em menor destaque), autor, versão, categoria, estado e tamanho. Os cabeçalhos ordenam a lista; a busca ignora maiúsculas/minúsculas e acentos simples e considera título, nome do arquivo, autor e tags. A seleção por checkbox é independente da linha escolhida para detalhes. O painel lateral de detalhes é redimensionável e recolhível; mostra tags, descrição selecionável, propriedades locais e caminho completo copiável. Metadados de `mod_info/*/info.json` são lidos sem extração, limitados a cinco entradas de até 1 MiB cada. `vehicles/<pasta>/info.json` é usado somente como fallback de título, autor e descrição. Descrições têm marcação HTML/BBCode básica removida e limite de 4.000 caracteres.
+Quando presentes no `info.json`, `version_string`, `current_version_id`, `resource_version_id` e `automationversion` são aceitos como variações de versão, e `username` como fallback de autor. Os valores podem ser texto, número ou item de lista; a comparação das chaves ignora maiúsculas.
+
+Na versao Rust, ZIPs reconhecidos diretamente na raiz e diretamente em `Configs e carrocerias`, `Graficos`, `Mapas`, `Mecanica-gameplay`, `Mods de graficos`, `Pecas e upgrades`, `Sons`, `UI-HUD` e `Veiculos completos` aparecem como **Ativo**. A leitura nao e recursiva: outras subpastas, inclusive `repo` e `unpacked`, sao ignoradas. A lista e os detalhes exibem **Subpasta** (`Raiz` ou o nome da pasta), e ha um filtro por esse campo. ZIPs desativados podem ficar na raiz ou em uma subpasta de primeiro nivel; ao reativar, voltam para essa mesma subpasta. Ao desativar um ZIP de uma categoria, a pasta correspondente e criada no armazenamento de desativados somente quando a movimentacao e confirmada. O estado **Em subpasta (revisar)** nao e usado nessa versao; essa divergencia em relacao ao PowerShell e intencional para corresponder ao layout carregado pelo jogo.
+
+Antes de confirmar qualquer movimentacao, a previa mostra a origem, o destino e os conflitos, e exibe o aviso: “O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.” A movimentacao e bloqueada se `BeamNG.drive.x64.exe` estiver em execucao ou se nao for possivel verificar o processo. `--what-if` continua permitido com o jogo aberto e nao cria pastas.
+
+Diferencas intencionais adicionais: nao ha menu de terminal Rust e as miniaturas suportadas pela versao compilada sao PNG/JPEG. ZIPs invalidos aparecem como ignorados com a causa de leitura.
+
+Validacao:
+
+```powershell
+cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check
+cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings
+cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml
+cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml
+```

@@ -1,0 +1,28 @@
+# Rust build outputs
+rust/**/target/
+target/
+
+# Rust and native build products
+*.exe
+*.dll
+*.pdb
+*.rlib
+*.rmeta
+*.o
+*.obj
+*.lib
+*.exp
+*.ilk
+
+# BeamNG mod archives and game mod folders
+*.zip
+**/*.zip
+/mods/
+/mods-desativados/
+/Beamng Drive Configs/
+/BeamNG Mods arquivados/
+
+# Local IDE/editor state
+.vscode/
+.idea/
+*.code-workspace
