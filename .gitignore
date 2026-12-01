@@ -19,6 +19,7 @@ target/
 **/*.zip
 /mods/
 /mods-desativados/
+/report-etiquetas.txt
 /Beamng Drive Configs/
 /BeamNG Mods arquivados/
 

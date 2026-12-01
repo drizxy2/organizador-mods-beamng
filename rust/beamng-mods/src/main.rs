@@ -1,14 +1,14 @@
 use beamng_mods::{
-    candidate_mods_paths, destination_path, execute_moves, find_conflicts, inspect_info_json_keys,
-    inspect_mod_with_metrics, inspect_mod_with_source, inspect_mod_with_thumbnail,
-    inspect_mod_with_thumbnail_and_metrics, validate_disabled_path, ModItem, ModState, SourceState,
-    CATEGORIES, MANAGED_FOLDERS,
+    candidate_mods_paths, create_zip, destination_path, duplicate_groups, execute_moves,
+    find_conflicts, inspect_info_json_keys, inspect_mod_with_metrics, inspect_mod_with_source,
+    inspect_mod_with_thumbnail, inspect_mod_with_thumbnail_and_metrics, validate_disabled_path,
+    ModItem, ModState, SourceState, CATEGORIES, MANAGED_FOLDERS, WHAT_CHANGES_TAGS,
 };
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Write};
@@ -36,19 +36,413 @@ enum SortColumn {
     Version,
     Category,
     Subfolder,
+    WhatChanges,
     State,
     Size,
 }
 
+fn dump_tag_report(args: &Args) -> Result<(), String> {
+    let active = args
+        .mods_path
+        .as_ref()
+        .ok_or("--dump-tags requer --mods-path CAMINHO.")?;
+    if !active.is_dir() {
+        return Err(format!(
+            "A pasta de mods informada nao existe ou nao esta acessivel: {}",
+            active.display()
+        ));
+    }
+    let default_disabled = active
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("mods-desativados");
+    let disabled = args.disabled_path.as_ref().unwrap_or(&default_disabled);
+    let disabled = validate_disabled_path(active, disabled)?;
+    let (candidates, errors) = collect_zip_candidates(active, &disabled);
+    for error in errors {
+        println!("{}", serde_json::json!({"type": "error", "error": error}));
+    }
+    for candidate in candidates {
+        match inspect_mod_with_source(&candidate.path, candidate.source_state) {
+            Ok(item) => println!(
+                "{}",
+                serde_json::json!({
+                    "type": "mod",
+                    "name": item.name,
+                    "path": item.path.display().to_string(),
+                    "state": item.state.label(),
+                    "size_bytes": item.size_bytes,
+                    "what_changes": item.what_changes,
+                })
+            ),
+            Err(error) => println!(
+                "{}",
+                serde_json::json!({
+                    "type": "mod",
+                    "name": candidate.path.file_name().unwrap_or_default().to_string_lossy(),
+                    "path": candidate.path.display().to_string(),
+                    "error": error,
+                })
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ReportCandidate {
+    path: PathBuf,
+    current_subfolder: String,
+    source_state: SourceState,
+}
+
+struct ReportEntry {
+    path: PathBuf,
+    name: String,
+    current_subfolder: String,
+    size_bytes: u64,
+    item: Option<ModItem>,
+    error: Option<String>,
+}
+
+fn collect_recursive_zip_candidates(
+    active: &Path,
+    disabled: &Path,
+) -> Result<Vec<ReportCandidate>, String> {
+    let mut candidates = Vec::new();
+    for (root, tree_label, source_state) in [
+        (active, "Ativa", SourceState::Active),
+        (disabled, "Desativados", SourceState::Disabled),
+    ] {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            let entries = std::fs::read_dir(&directory).map_err(|error| {
+                format!("Nao foi possivel listar '{}': {error}", directory.display())
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "Nao foi possivel ler uma entrada em '{}': {error}",
+                        directory.display()
+                    )
+                })?;
+                let file_type = entry.file_type().map_err(|error| {
+                    format!(
+                        "Nao foi possivel verificar '{}': {error}",
+                        entry.path().display()
+                    )
+                })?;
+                let path = entry.path();
+                if file_type.is_dir() {
+                    pending.push(path);
+                } else if file_type.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+                {
+                    let relative_parent = path
+                        .parent()
+                        .and_then(|parent| parent.strip_prefix(root).ok())
+                        .filter(|relative| !relative.as_os_str().is_empty())
+                        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| "Raiz".to_owned());
+                    candidates.push(ReportCandidate {
+                        path,
+                        current_subfolder: format!("{tree_label}/{relative_parent}"),
+                        source_state,
+                    });
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|candidate| candidate.path.to_string_lossy().to_lowercase());
+    Ok(candidates)
+}
+
+fn inspect_report_candidates(candidates: Vec<ReportCandidate>) -> Vec<ReportEntry> {
+    candidates
+        .into_iter()
+        .map(|candidate| {
+            let name = candidate
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let size_bytes = std::fs::metadata(&candidate.path)
+                .map(|metadata| metadata.len())
+                .unwrap_or_default();
+            match inspect_mod_with_source(&candidate.path, candidate.source_state) {
+                Ok(mut item) => {
+                    item.subfolder = Some(candidate.current_subfolder.clone());
+                    ReportEntry {
+                        path: candidate.path,
+                        name,
+                        current_subfolder: candidate.current_subfolder,
+                        size_bytes,
+                        item: Some(item),
+                        error: None,
+                    }
+                }
+                Err(error) => ReportEntry {
+                    path: candidate.path,
+                    name,
+                    current_subfolder: candidate.current_subfolder,
+                    size_bytes,
+                    item: None,
+                    error: Some(format!("ZIP ilegivel: {error}")),
+                },
+            }
+        })
+        .collect()
+}
+
+fn report_cell(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' | '\t' => ' ',
+            '|' => '/',
+            character if character.is_control() => ' ',
+            character => character,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn report_reason(entry: &ReportEntry) -> String {
+    if let Some(error) = &entry.error {
+        return report_cell(error);
+    }
+    let Some(item) = &entry.item else {
+        return "ZIP nao inspecionado.".to_owned();
+    };
+    let mut reasons = item.what_changes_evidence.clone();
+    if !item.recognized {
+        reasons.push(format!("estrutura nao reconhecida: {}", item.evidence));
+    }
+    if item.what_changes.is_empty() {
+        reasons.push("nenhuma etiqueta automatica reconhecida".to_owned());
+    }
+    if reasons.is_empty() {
+        reasons.push("sem tags info.json ou caminhos classificaveis".to_owned());
+    }
+    report_cell(&reasons.join("; "))
+}
+
+fn render_tag_report(entries: &[ReportEntry]) -> String {
+    let mut report = String::new();
+    report.push_str("Relatorio de etiquetas BeamNG.drive\n");
+    report.push_str("Somente leitura; os ZIPs nao foram extraidos nem executados.\n\n");
+    report.push_str("ARQUIVOS\n");
+    report.push_str("arquivo.zip | subpasta atual | etiquetas | motivo\n");
+    for entry in entries {
+        let labels = entry
+            .item
+            .as_ref()
+            .map(|item| item.what_changes.join(", "))
+            .filter(|labels| !labels.is_empty())
+            .unwrap_or_else(|| "Sem etiquetas".to_owned());
+        report.push_str(&format!(
+            "{} | {} | {} | {}\n",
+            report_cell(&entry.name),
+            report_cell(&entry.current_subfolder),
+            report_cell(&labels),
+            report_reason(entry)
+        ));
+    }
+
+    report.push_str("\nCONTAGENS POR ETIQUETA\n");
+    let mut counts: BTreeMap<&str, usize> =
+        WHAT_CHANGES_TAGS.iter().map(|label| (*label, 0)).collect();
+    for item in entries.iter().filter_map(|entry| entry.item.as_ref()) {
+        for label in &item.what_changes {
+            *counts.entry(label).or_default() += 1;
+        }
+    }
+    for (label, count) in counts {
+        report.push_str(&format!("{label}: {count}\n"));
+    }
+
+    report.push_str("\nSEM ETIQUETAS\n");
+    let unlabelled: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .item
+                .as_ref()
+                .is_none_or(|item| item.what_changes.is_empty())
+        })
+        .collect();
+    if unlabelled.is_empty() {
+        report.push_str("Nenhum.\n");
+    } else {
+        for entry in unlabelled {
+            report.push_str(&format!(
+                "{} | {} | {}\n",
+                report_cell(&entry.name),
+                report_cell(&entry.current_subfolder),
+                report_reason(entry)
+            ));
+        }
+    }
+
+    report.push_str("\nTRES OU MAIS ETIQUETAS\n");
+    let many_labels: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .item
+                .as_ref()
+                .filter(|item| item.what_changes.len() >= 3)
+                .map(|item| (entry, item))
+        })
+        .collect();
+    if many_labels.is_empty() {
+        report.push_str("Nenhum.\n");
+    } else {
+        for (entry, item) in many_labels {
+            report.push_str(&format!(
+                "{} | {} | {} | {}\n",
+                report_cell(&entry.name),
+                report_cell(&entry.current_subfolder),
+                report_cell(&item.what_changes.join(", ")),
+                report_reason(entry)
+            ));
+        }
+    }
+
+    report.push_str("\nDUPLICADOS EXATOS\n");
+    let inspected: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.item.clone())
+        .collect();
+    let duplicate_groups = duplicate_groups(&inspected);
+    if duplicate_groups.is_empty() {
+        report.push_str("Nenhum.\n");
+    } else {
+        for group in duplicate_groups {
+            let group_entries: Vec<_> = group
+                .iter()
+                .filter_map(|path| entries.iter().find(|entry| &entry.path == path))
+                .collect();
+            if let Some(first) = group_entries.first() {
+                report.push_str(&format!(
+                    "{} ({} bytes): {}\n",
+                    report_cell(&first.name),
+                    first.size_bytes,
+                    group_entries
+                        .iter()
+                        .map(|entry| report_cell(&entry.current_subfolder))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        report.push_str("Grupos confirmados por nome, tamanho, hash e comparacao dos bytes.\n");
+    }
+    report
+}
+
+fn output_is_outside_tree(output: &Path, tree: &Path) -> Result<bool, String> {
+    let output_parent = output
+        .parent()
+        .ok_or_else(|| "Caminho do relatorio sem pasta pai.".to_owned())?
+        .canonicalize()
+        .map_err(|error| format!("Nao foi possivel resolver a pasta do relatorio: {error}"))?;
+    let output_path = output_parent.join(
+        output
+            .file_name()
+            .ok_or_else(|| "Caminho do relatorio sem nome de arquivo.".to_owned())?,
+    );
+    let tree_path = tree
+        .canonicalize()
+        .map_err(|error| format!("Nao foi possivel resolver '{}': {error}", tree.display()))?;
+    let output_text = output_path.to_string_lossy().to_lowercase();
+    let tree_text = tree_path.to_string_lossy().to_lowercase();
+    let prefix = format!("{}{}", tree_text.trim_end_matches('\\'), '\\');
+    Ok(output_text != tree_text && !output_text.starts_with(&prefix))
+}
+
+fn write_recursive_tag_report(args: &Args) -> Result<(), String> {
+    let active = args
+        .mods_path
+        .as_ref()
+        .ok_or("--report-etiquetas requer --mods-path CAMINHO.")?;
+    if !active.is_dir() {
+        return Err(format!("Pasta ativa invalida: {}", active.display()));
+    }
+    let default_disabled = active
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("mods-desativados");
+    let disabled = args.disabled_path.as_ref().unwrap_or(&default_disabled);
+    let disabled = validate_disabled_path(active, disabled)?;
+    if disabled.exists() && !disabled.is_dir() {
+        return Err(format!(
+            "A pasta de desativados nao e um diretorio: {}",
+            disabled.display()
+        ));
+    }
+    let output = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join("report-etiquetas.txt");
+    if !output_is_outside_tree(&output, active)? {
+        return Err("O relatorio nao pode ser escrito dentro da pasta ativa.".to_owned());
+    }
+    if disabled.is_dir() && !output_is_outside_tree(&output, &disabled)? {
+        return Err("O relatorio nao pode ser escrito dentro de mods-desativados.".to_owned());
+    }
+    let candidates = collect_recursive_zip_candidates(active, &disabled)?;
+    let entries = inspect_report_candidates(candidates);
+    let report = render_tag_report(&entries);
+    let mut output_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .map_err(|error| format!("Nao foi possivel criar '{}': {error}", output.display()))?;
+    output_file
+        .write_all(report.as_bytes())
+        .map_err(|error| format!("Nao foi possivel escrever '{}': {error}", output.display()))?;
+    println!(
+        "Relatorio criado: {} ({} ZIPs)",
+        output.display(),
+        entries.len()
+    );
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
     let timing_started = Instant::now();
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
         }
     };
+    if args.report_etiquetas {
+        if args.demo || args.what_if || args.dump_keys || args.dump_tags {
+            eprintln!("--report-etiquetas nao pode ser combinado com outros modos de leitura.");
+            std::process::exit(2);
+        }
+        if let Err(error) = write_recursive_tag_report(&args) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.demo {
+        if let Err(error) = prepare_demo(&mut args) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
     if args.dump_keys {
         if let Err(error) = dump_info_json_keys(&args) {
             eprintln!("{error}");
@@ -56,9 +450,21 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.dump_tags {
+        if let Err(message) = dump_tag_report(&args) {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let window_title = if args.demo {
+        "Gerenciador de mods do BeamNG.drive — DEMO temporária"
+    } else {
+        "Gerenciador de mods do BeamNG.drive"
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Gerenciador de mods do BeamNG.drive")
+            .with_title(window_title)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([1000.0, 640.0]),
         ..Default::default()
@@ -70,7 +476,7 @@ fn main() -> eframe::Result<()> {
         );
     }
     eframe::run_native(
-        "Gerenciador de mods do BeamNG.drive",
+        window_title,
         options,
         Box::new(move |creation_context| {
             Ok(Box::new(ManagerApp::new(
@@ -89,6 +495,9 @@ struct Args {
     what_if: bool,
     timing: bool,
     dump_keys: bool,
+    dump_tags: bool,
+    report_etiquetas: bool,
+    demo: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -120,9 +529,12 @@ fn parse_args() -> Result<Args, String> {
             "--what-if" => args.what_if = true,
             "--timing" => args.timing = true,
             "--dump-keys" => args.dump_keys = true,
+            "--dump-tags" => args.dump_tags = true,
+            "--report-etiquetas" => args.report_etiquetas = true,
+            "--demo" => args.demo = true,
             "-h" | "--help" => {
                 println!(
-                    "Uso: beamng-mods [--mods-path CAMINHO] [--disabled-path CAMINHO] [--what-if] [--timing] [--dump-keys]"
+                    "Uso: beamng-mods [--mods-path CAMINHO] [--disabled-path CAMINHO] [--what-if] [--timing] [--dump-keys] [--dump-tags] [--report-etiquetas] [--demo]"
                 );
                 std::process::exit(0);
             }
@@ -130,6 +542,96 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(args)
+}
+
+fn prepare_demo(args: &mut Args) -> Result<(), String> {
+    if args.mods_path.is_some() || args.disabled_path.is_some() {
+        return Err("--demo nao pode ser combinado com --mods-path ou --disabled-path.".to_owned());
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "beamng-mods-demo-{}-{timestamp}",
+        std::process::id()
+    ));
+    let (mods, disabled) = create_demo_fixtures(&root)?;
+    std::env::set_var("LOCALAPPDATA", root.join("appdata"));
+    args.mods_path = Some(mods);
+    args.disabled_path = Some(disabled);
+    eprintln!(
+        "[demo] Apenas ZIPs sinteticos em pasta temporaria: {}",
+        root.display()
+    );
+    eprintln!("[demo] Nenhum arquivo sera removido automaticamente.");
+    Ok(())
+}
+
+fn create_demo_fixtures(root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let mods = root.join("mods");
+    let disabled = root.join("mods-desativados");
+    std::fs::create_dir_all(mods.join("Graficos")).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(mods.join("Veiculos completos")).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&disabled).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(root.join("appdata")).map_err(|error| error.to_string())?;
+
+    let duplicate_source = root.join("duplicate-source.zip");
+    create_zip(
+        &duplicate_source,
+        &[(
+            "mod_info/demo/info.json",
+            br#"{"title":"Duplicado de demonstracao","tags":["UI"]}"#,
+        )],
+    )?;
+    std::fs::copy(
+        &duplicate_source,
+        mods.join("Graficos").join("duplicate.zip"),
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::copy(
+        &duplicate_source,
+        mods.join("Veiculos completos").join("duplicate.zip"),
+    )
+    .map_err(|error| error.to_string())?;
+
+    create_zip(
+        &mods.join("demo-library.zip"),
+        &[(
+            "mod_info/library/info.json",
+            br#"{"title":"Demo Library","tags":["Biblioteca"]}"#,
+        )],
+    )?;
+    create_zip(
+        &mods.join("dependent-mod.zip"),
+        &[(
+            "mod_info/dependent/info.json",
+            br#"{"title":"Dependent Demo Mod","dependencies":["Demo Library"]}"#,
+        )],
+    )?;
+    create_zip(
+        &mods.join("ui-demo.zip"),
+        &[
+            (
+                "mod_info/ui/info.json",
+                br#"{"title":"Demo UI","tags":["UI"]}"#,
+            ),
+            ("ui/modules/demo.js", b"synthetic demo only"),
+        ],
+    )?;
+    create_zip(
+        &mods.join("path-tags-demo.zip"),
+        &[
+            ("vehicles/demo/main.dae", b""),
+            ("vehicles/common/shared.jbeam", b""),
+            ("levels/demo/main.level.json", b""),
+            ("ui/modules/demo.js", b""),
+            ("art/demo/materials.json", b""),
+            ("art/sound/demo.ogg", b""),
+            ("lua/vehicle/extensions/demo.lua", b""),
+        ],
+    )?;
+    Ok((mods, disabled))
 }
 
 fn dump_info_json_keys(args: &Args) -> Result<(), String> {
@@ -207,6 +709,7 @@ enum ScanEvent {
     Candidates(Vec<PathBuf>),
     Items(Vec<ScannedItem>),
     Thumbnail(PathBuf, Option<egui::ColorImage>),
+    DetailThumbnail(PathBuf, Option<egui::ColorImage>),
     Done(ScanMetrics),
     Error(String),
 }
@@ -274,6 +777,13 @@ struct ScanMetrics {
 }
 
 #[derive(Clone)]
+struct WhatChangesCacheEntry {
+    size_bytes: u64,
+    modified_nanos: u128,
+    tags: Vec<String>,
+}
+
+#[derive(Clone)]
 struct ScanCandidate {
     path: PathBuf,
     source_state: SourceState,
@@ -299,19 +809,28 @@ struct ManagerApp {
     category_filter: String,
     state_filter: String,
     subfolder_filter: String,
+    what_changes_filter: String,
     visible_indices_cache: Vec<usize>,
     cached_search: String,
     cached_category_filter: String,
     cached_state_filter: String,
     cached_subfolder_filter: String,
+    cached_what_changes_filter: String,
     visible_cache_dirty: bool,
     sort_column: SortColumn,
     sort_ascending: bool,
     cached_sort_column: SortColumn,
     cached_sort_ascending: bool,
-    duplicate_names_cache: HashSet<String>,
+    column_widths: [f32; 8],
+    column_resize_origin: Option<(usize, f32)>,
+    duplicate_paths_cache: HashSet<PathBuf>,
     duplicate_cache_dirty: bool,
+    what_changes_cache: HashMap<String, WhatChangesCacheEntry>,
+    tag_overrides: HashMap<String, Vec<String>>,
     thumbnail_cache: HashMap<PathBuf, TextureHandle>,
+    detail_thumbnail_cache: HashMap<PathBuf, TextureHandle>,
+    detail_thumbnail_loading: HashSet<PathBuf>,
+    detail_thumbnail_missing: HashSet<PathBuf>,
     thumbnail_images: HashMap<PathBuf, egui::ColorImage>,
     thumbnail_memory_bytes: usize,
     thumbnail_loading: HashSet<PathBuf>,
@@ -350,19 +869,28 @@ impl ManagerApp {
             category_filter: "Todas".to_owned(),
             state_filter: "Todos".to_owned(),
             subfolder_filter: "Todas".to_owned(),
+            what_changes_filter: "Todas".to_owned(),
             visible_indices_cache: Vec::new(),
             cached_search: String::new(),
             cached_category_filter: String::new(),
             cached_state_filter: String::new(),
             cached_subfolder_filter: String::new(),
+            cached_what_changes_filter: String::new(),
             visible_cache_dirty: true,
             sort_column: SortColumn::Title,
             sort_ascending: true,
             cached_sort_column: SortColumn::Title,
             cached_sort_ascending: true,
-            duplicate_names_cache: HashSet::new(),
+            column_widths: [170.0, 88.0, 65.0, 100.0, 110.0, 220.0, 112.0, 70.0],
+            column_resize_origin: None,
+            duplicate_paths_cache: HashSet::new(),
             duplicate_cache_dirty: true,
+            what_changes_cache: load_what_changes_cache(),
+            tag_overrides: load_tag_overrides(),
             thumbnail_cache: HashMap::new(),
+            detail_thumbnail_cache: HashMap::new(),
+            detail_thumbnail_loading: HashSet::new(),
+            detail_thumbnail_missing: HashSet::new(),
             thumbnail_images: HashMap::new(),
             thumbnail_memory_bytes: 0,
             thumbnail_loading: HashSet::new(),
@@ -425,9 +953,13 @@ impl ManagerApp {
         self.thumbnail_memory_bytes = 0;
         self.thumbnail_loading.clear();
         self.thumbnail_cache.clear();
+        self.detail_thumbnail_cache.clear();
+        self.detail_thumbnail_loading.clear();
+        self.detail_thumbnail_missing.clear();
         self.thumbnail_missing.clear();
         self.visible_cache_dirty = true;
         self.duplicate_cache_dirty = true;
+        self.duplicate_paths_cache.clear();
         self.scan_total = 0;
         self.scan_complete = false;
         self.scan_error = None;
@@ -631,6 +1163,9 @@ impl ManagerApp {
                                         tag_line: None,
                                         description: String::new(),
                                         tags: Vec::new(),
+                                        what_changes: Vec::new(),
+                                        what_changes_evidence: Vec::new(),
+                                        dependencies: Vec::new(),
                                         resource_version: None,
                                         last_update: None,
                                         size_bytes: metadata
@@ -638,6 +1173,7 @@ impl ManagerApp {
                                             .map(|metadata| metadata.len())
                                             .unwrap_or_default(),
                                         modified: None,
+                                        modified_nanos: 0,
                                         zip_entries: 0,
                                         category: "-".to_owned(),
                                         state: ModState::Ignored,
@@ -757,9 +1293,9 @@ impl ManagerApp {
     }
 
     fn receive_scan_events(&mut self, context: &egui::Context) {
-        let Some(receiver) = &self.scan_receiver else {
+        if self.scan_receiver.is_none() {
             return;
-        };
+        }
         let mut start_scan = false;
         let mut processed_events = 0;
         loop {
@@ -767,7 +1303,12 @@ impl ManagerApp {
                 context.request_repaint();
                 break;
             }
-            let event = match receiver.try_recv() {
+            let event = match self
+                .scan_receiver
+                .as_ref()
+                .expect("fila de eventos de varredura")
+                .try_recv()
+            {
                 Ok(event) => event,
                 Err(_) => break,
             };
@@ -783,11 +1324,16 @@ impl ManagerApp {
                     }
                 }
                 ScanEvent::Items(items) => {
-                    for scanned in items {
+                    for mut scanned in items {
+                        self.apply_tag_cache(&mut scanned.item);
                         self.items.push(scanned.item);
                     }
                     self.visible_cache_dirty = true;
                     self.duplicate_cache_dirty = true;
+                    if let Err(error) = save_what_changes_cache(&self.what_changes_cache) {
+                        self.scan_error =
+                            Some(format!("Falha ao salvar cache de etiquetas: {error}"));
+                    }
                 }
                 ScanEvent::Thumbnail(path, thumbnail) => {
                     self.thumbnail_loading.remove(&path);
@@ -812,6 +1358,23 @@ impl ManagerApp {
                         }
                     } else {
                         self.thumbnail_missing.insert(path);
+                    }
+                    context.request_repaint();
+                }
+                ScanEvent::DetailThumbnail(path, thumbnail) => {
+                    self.detail_thumbnail_loading.remove(&path);
+                    if let Some(image) = thumbnail {
+                        self.detail_thumbnail_cache.insert(
+                            path.to_path_buf(),
+                            context.load_texture(
+                                format!("detail-{}", path.display()),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ),
+                        );
+                        self.detail_thumbnail_missing.remove(&path);
+                    } else {
+                        self.detail_thumbnail_missing.insert(path);
                     }
                     context.request_repaint();
                 }
@@ -881,11 +1444,133 @@ impl ManagerApp {
         }
     }
 
+    fn apply_tag_cache(&mut self, item: &mut ModItem) {
+        let key = normalized_item_path(&item.path);
+        let computed_tags = item.what_changes.clone();
+        if let Some(cached) = self.what_changes_cache.get(&key) {
+            if cached_tags_match(item, cached) {
+                item.what_changes.clone_from(&cached.tags);
+            }
+        }
+        self.what_changes_cache.insert(
+            key.clone(),
+            WhatChangesCacheEntry {
+                size_bytes: item.size_bytes,
+                modified_nanos: item.modified_nanos,
+                tags: computed_tags,
+            },
+        );
+        if let Some(overrides) = self.tag_overrides.get(&key) {
+            item.what_changes.clone_from(overrides);
+        }
+    }
+
+    fn visible_state_counts(&self) -> (usize, usize) {
+        self.visible_indices_cache
+            .iter()
+            .fold((0, 0), |mut counts, index| {
+                match self.items[*index].state {
+                    ModState::Active => counts.0 += 1,
+                    ModState::Disabled => counts.1 += 1,
+                    ModState::Ignored => {}
+                }
+                counts
+            })
+    }
+
+    fn visible_group_counts(&self) -> Vec<(String, usize, usize)> {
+        let mut counts: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        for index in &self.visible_indices_cache {
+            let item = &self.items[*index];
+            let mut groups = vec![
+                ("Categoria".to_owned(), item.category.clone()),
+                ("Subpasta".to_owned(), subfolder_label(item).to_owned()),
+            ];
+            groups.extend(
+                item.what_changes
+                    .iter()
+                    .map(|tag| ("O que muda".to_owned(), tag.clone())),
+            );
+            for group in groups {
+                let count = counts.entry(group).or_default();
+                match item.state {
+                    ModState::Active => count.0 += 1,
+                    ModState::Disabled => count.1 += 1,
+                    ModState::Ignored => {}
+                }
+            }
+        }
+        let mut counts: Vec<_> = counts
+            .into_iter()
+            .map(|((kind, value), (active, disabled))| {
+                (format!("{kind} {value}"), active, disabled)
+            })
+            .collect();
+        counts.sort_by(|left, right| left.0.cmp(&right.0));
+        counts
+    }
+
+    fn update_manual_tags(&mut self, path: &Path, tags: Option<Vec<String>>) {
+        let key = normalized_item_path(path);
+        let mut overrides = self.tag_overrides.clone();
+        if let Some(tags) = &tags {
+            overrides.insert(key.clone(), tags.clone());
+        } else {
+            overrides.remove(&key);
+        }
+        match save_tag_overrides(&overrides) {
+            Ok(()) => {
+                self.tag_overrides = overrides;
+                let automatic_tags = self
+                    .what_changes_cache
+                    .get(&key)
+                    .map(|entry| entry.tags.clone())
+                    .unwrap_or_default();
+                if let Some(item) = self.items.iter_mut().find(|item| item.path == path) {
+                    item.what_changes = tags.unwrap_or(automatic_tags);
+                }
+                self.visible_cache_dirty = true;
+                self.toast =
+                    Some("Etiquetas salvas no arquivo de correcoes do aplicativo.".to_owned());
+            }
+            Err(error) => {
+                self.toast = Some(format!("Falha ao salvar etiquetas: {error}"));
+            }
+        }
+    }
+
+    fn remap_moved_overrides(&mut self, moves: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+        let mut overrides = self.tag_overrides.clone();
+        let mut changed = false;
+        for (source, destination) in moves {
+            let source_key = normalized_item_path(source);
+            let destination_key = normalized_item_path(destination);
+            if let Some(tags) = overrides.remove(&source_key) {
+                overrides.insert(destination_key, tags);
+                changed = true;
+            }
+        }
+        if changed {
+            save_tag_overrides(&overrides)?;
+            self.tag_overrides = overrides;
+        }
+        Ok(())
+    }
+
     fn refresh_catalog_caches(&mut self) {
+        if self.duplicate_cache_dirty && self.scan_complete {
+            self.duplicate_paths_cache = duplicate_groups(&self.items)
+                .into_iter()
+                .flatten()
+                .collect();
+            self.duplicate_cache_dirty = false;
+        }
+
         let filters_changed = self.cached_search != self.search
             || self.cached_category_filter != self.category_filter
             || self.cached_state_filter != self.state_filter
             || self.cached_subfolder_filter != self.subfolder_filter
+            || self.cached_what_changes_filter != self.what_changes_filter
             || self.cached_sort_column != self.sort_column
             || self.cached_sort_ascending != self.sort_ascending;
         if self.visible_cache_dirty || filters_changed {
@@ -896,9 +1581,17 @@ impl ManagerApp {
                 .enumerate()
                 .filter(|(_, item)| {
                     (self.category_filter == "Todas" || item.category == self.category_filter)
-                        && (self.state_filter == "Todos" || item.state.label() == self.state_filter)
+                        && (self.state_filter == "Todos"
+                            || self.state_filter == "Duplicados"
+                                && self.duplicate_paths_cache.contains(&item.path)
+                            || item.state.label() == self.state_filter)
                         && (self.subfolder_filter == "Todas"
                             || subfolder_label(item) == self.subfolder_filter)
+                        && (self.what_changes_filter == "Todas"
+                            || item
+                                .what_changes
+                                .iter()
+                                .any(|tag| tag == &self.what_changes_filter))
                         && (search.is_empty()
                             || [
                                 item.title.as_str(),
@@ -907,6 +1600,7 @@ impl ManagerApp {
                             ]
                             .into_iter()
                             .chain(item.tags.iter().map(String::as_str))
+                            .chain(item.what_changes.iter().map(String::as_str))
                             .any(|value| fold_search(value).contains(&search)))
                 })
                 .map(|(index, _)| index)
@@ -926,6 +1620,10 @@ impl ManagerApp {
                     SortColumn::Subfolder => {
                         subfolder_label(left_item).cmp(subfolder_label(right_item))
                     }
+                    SortColumn::WhatChanges => left_item
+                        .what_changes
+                        .join(", ")
+                        .cmp(&right_item.what_changes.join(", ")),
                     SortColumn::State => left_item.state.label().cmp(right_item.state.label()),
                     SortColumn::Size => left_item.size_bytes.cmp(&right_item.size_bytes),
                 };
@@ -942,35 +1640,11 @@ impl ManagerApp {
             self.cached_state_filter.clone_from(&self.state_filter);
             self.cached_subfolder_filter
                 .clone_from(&self.subfolder_filter);
+            self.cached_what_changes_filter
+                .clone_from(&self.what_changes_filter);
             self.cached_sort_column = self.sort_column;
             self.cached_sort_ascending = self.sort_ascending;
             self.visible_cache_dirty = false;
-        }
-        if self.duplicate_cache_dirty {
-            let mut states: HashMap<String, HashSet<SourceState>> = HashMap::new();
-            for item in &self.items {
-                if matches!(
-                    item.source_state,
-                    SourceState::Active | SourceState::Disabled
-                ) {
-                    states
-                        .entry(format!(
-                            "{}/{}",
-                            item.subfolder.as_deref().unwrap_or("").to_lowercase(),
-                            item.name.to_lowercase()
-                        ))
-                        .or_default()
-                        .insert(item.source_state);
-                }
-            }
-            self.duplicate_names_cache = states
-                .into_iter()
-                .filter(|(_, states)| {
-                    states.contains(&SourceState::Active) && states.contains(&SourceState::Disabled)
-                })
-                .map(|(name, _)| name)
-                .collect();
-            self.duplicate_cache_dirty = false;
         }
     }
 
@@ -988,7 +1662,67 @@ impl ManagerApp {
 
     fn open_preview(&mut self, action: SourceState) {
         let candidates = self.selected_items(action);
+        self.open_preview_for_items(action, candidates, false);
+    }
+
+    fn open_filter_preview(&mut self, action: SourceState) {
+        let candidates = self
+            .visible_indices_cache
+            .iter()
+            .filter_map(|index| self.items.get(*index))
+            .filter(|item| item.recognized && item.state.source() != Some(action))
+            .cloned()
+            .collect();
+        self.open_preview_for_items(action, candidates, false);
+    }
+
+    fn open_category_preview(&mut self) {
+        let candidates: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| item.recognized && self.selected.contains(&item.path))
+            .filter(|item| {
+                let category_folder = (item.category != "Outros").then_some(item.category.as_str());
+                item.source_state != SourceState::Active
+                    || item.subfolder.as_deref() != category_folder
+            })
+            .cloned()
+            .collect();
+        self.open_preview_for_items(SourceState::Active, candidates, true);
+    }
+
+    fn open_duplicate_preview(&mut self) {
+        let mut candidates = Vec::new();
+        for group in duplicate_groups(&self.items) {
+            let active: Vec<_> = group
+                .iter()
+                .filter_map(|path| self.items.iter().find(|item| &item.path == path))
+                .filter(|item| item.source_state == SourceState::Active)
+                .collect();
+            if let Some(keeper_path) = active.first().map(|item| item.path.clone()) {
+                candidates.extend(
+                    active
+                        .into_iter()
+                        .filter(|item| item.path != keeper_path)
+                        .cloned(),
+                );
+            }
+        }
         if candidates.is_empty() {
+            self.toast = Some("Nao ha copias extras ativas para desativar.".to_owned());
+            return;
+        }
+        self.open_preview_for_items(SourceState::Disabled, candidates, false);
+    }
+
+    fn open_preview_for_items(
+        &mut self,
+        action: SourceState,
+        candidates: Vec<ModItem>,
+        organize_by_category: bool,
+    ) {
+        if candidates.is_empty() {
+            self.toast = Some("Nenhum mod elegivel corresponde a esta acao.".to_owned());
             return;
         }
         let Some(active) = self.active_directory.as_ref() else {
@@ -998,13 +1732,34 @@ impl ManagerApp {
             SourceState::Active => active,
             SourceState::Disabled => self.disabled_directory.as_ref().unwrap_or(active),
         };
-        let conflicts = find_conflicts(&candidates, action);
+        let conflicts = if organize_by_category {
+            HashSet::new()
+        } else {
+            find_conflicts(&candidates, action)
+        };
+        let planned_subfolders: HashMap<PathBuf, Option<String>> = candidates
+            .iter()
+            .map(|item| {
+                let subfolder = if organize_by_category && item.category != "Outros" {
+                    Some(item.category.clone())
+                } else if organize_by_category {
+                    None
+                } else {
+                    item.subfolder.clone()
+                };
+                (item.path.clone(), subfolder)
+            })
+            .collect();
         let mut destinations: HashMap<String, usize> = HashMap::new();
         for item in &candidates {
+            let subfolder = planned_subfolders
+                .get(&item.path)
+                .and_then(Option::as_deref)
+                .unwrap_or("");
             *destinations
                 .entry(format!(
                     "{}/{}",
-                    item.subfolder.as_deref().unwrap_or("").to_lowercase(),
+                    subfolder.to_lowercase(),
                     item.name.to_lowercase()
                 ))
                 .or_default() += 1;
@@ -1016,8 +1771,11 @@ impl ManagerApp {
             .collect();
         let mut plans = Vec::with_capacity(candidates.len());
         for item in candidates {
+            let destination_subfolder = planned_subfolders
+                .get(&item.path)
+                .and_then(Option::as_deref);
             let destination =
-                match destination_path(target_directory, item.subfolder.as_deref(), &item.name) {
+                match destination_path(target_directory, destination_subfolder, &item.name) {
                     Ok(path) => path,
                     Err(error) => {
                         self.toast = Some(format!("Destino invalido: {error}"));
@@ -1029,7 +1787,7 @@ impl ManagerApp {
             let preexisting = !same_path && destination.exists();
             let destination_key = format!(
                 "{}/{}",
-                item.subfolder.as_deref().unwrap_or("").to_lowercase(),
+                destination_subfolder.unwrap_or("").to_lowercase(),
                 item.name.to_lowercase()
             );
             let selected_conflict =
@@ -1054,10 +1812,13 @@ impl ManagerApp {
                 same_path,
             });
         }
+        let dependency_warnings = dependency_warnings(&self.items, &plans, action);
         self.preview = Some(PreviewState {
             action,
             plans,
+            dependency_warnings,
             confirmation: String::new(),
+            dependency_confirmed: false,
         });
     }
 
@@ -1085,7 +1846,13 @@ impl ManagerApp {
         }
         match execute_moves(&moves, false, beamng_is_running) {
             Ok(()) => {
-                self.toast = Some(format!("Concluido: {} arquivo(s).", moves.len()));
+                let result = self.remap_moved_overrides(&moves);
+                self.toast = Some(match result {
+                    Ok(()) => format!("Concluido: {} arquivo(s).", moves.len()),
+                    Err(error) => format!(
+                        "Arquivos movidos, mas nao foi possivel atualizar as correcoes manuais: {error}"
+                    ),
+                });
                 if let Some(active) = self.active_directory.clone() {
                     self.active_directory = Some(active);
                     self.begin_scan();
@@ -1102,6 +1869,7 @@ impl ManagerApp {
         {
             return;
         }
+
         let Some(image) = self.thumbnail_images.remove(&item.path) else {
             if self.scan_complete && self.thumbnail_loading.insert(item.path.clone()) {
                 if let Some(sender) = self.scan_sender.clone() {
@@ -1152,21 +1920,54 @@ impl ManagerApp {
         }
     }
 
-    fn sort_header(&mut self, ui: &mut egui::Ui, label: &str, column: SortColumn, width: f32) {
+    fn request_detail_thumbnail(&mut self, context: &egui::Context, item: &ModItem) {
+        if self.detail_thumbnail_cache.contains_key(&item.path)
+            || self.detail_thumbnail_missing.contains(&item.path)
+            || !self.detail_thumbnail_loading.insert(item.path.clone())
+        {
+            return;
+        }
+        let Some(sender) = self.scan_sender.clone() else {
+            self.detail_thumbnail_loading.remove(&item.path);
+            self.detail_thumbnail_missing.insert(item.path.clone());
+            return;
+        };
+        let path = item.path.clone();
+        let source_state = item.source_state;
+        let repaint_context = context.clone();
+        thread::spawn(move || {
+            let image = inspect_mod_with_thumbnail(&path, source_state)
+                .ok()
+                .and_then(|(_, bytes)| bytes)
+                .and_then(|bytes| thumbnail_color_image_with_limit(&bytes, 1024));
+            if sender.send(ScanEvent::DetailThumbnail(path, image)).is_ok() {
+                repaint_context.request_repaint();
+            }
+        });
+    }
+
+    fn sort_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        column: SortColumn,
+        column_index: usize,
+    ) {
+        let width = self.column_widths[column_index];
         let text = if self.sort_column == column {
             format!("{label} {}", if self.sort_ascending { "▲" } else { "▼" })
         } else {
             label.to_owned()
         };
-        if ui
+        let response = ui
             .add_sized(
                 [width, 22.0],
                 egui::Label::new(text)
                     .sense(egui::Sense::click())
                     .selectable(false),
             )
-            .clicked()
-        {
+            .on_hover_text("Clique para ordenar; arraste o divisor à direita para redimensionar.");
+        if response.clicked() {
             if self.sort_column == column {
                 self.sort_ascending = !self.sort_ascending;
             } else {
@@ -1175,13 +1976,33 @@ impl ManagerApp {
             }
             self.visible_cache_dirty = true;
         }
+        let resize = ui
+            .allocate_response(egui::vec2(6.0, 22.0), egui::Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("Arraste para redimensionar esta coluna.");
+        if resize.drag_started() {
+            self.column_resize_origin = Some((column_index, width));
+        }
+        if resize.dragged() {
+            if let Some((index, initial_width)) = self.column_resize_origin {
+                if index == column_index {
+                    self.column_widths[index] =
+                        (initial_width + resize.drag_delta().x).clamp(48.0, 420.0);
+                }
+            }
+        }
+        if resize.drag_stopped() {
+            self.column_resize_origin = None;
+        }
     }
 }
 
 struct PreviewState {
     action: SourceState,
     plans: Vec<PlannedMove>,
+    dependency_warnings: Vec<(String, bool)>,
     confirmation: String,
+    dependency_confirmed: bool,
 }
 
 fn collect_zip_candidates(active: &Path, disabled: &Path) -> (Vec<ScanCandidate>, Vec<String>) {
@@ -1318,6 +2139,154 @@ fn thumbnail_cache_directory() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|path| path.join("BeamNG-Mod-Manager").join("thumbnail-cache"))
+}
+
+fn manager_data_directory() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("BeamNG-Mod-Manager"))
+}
+
+fn what_changes_cache_path() -> Option<PathBuf> {
+    manager_data_directory().map(|path| path.join("what-changes-cache.json"))
+}
+
+fn tag_overrides_path() -> Option<PathBuf> {
+    manager_data_directory().map(|path| path.join("what-changes-overrides.json"))
+}
+
+fn normalized_item_path(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn cached_tags_match(item: &ModItem, cached: &WhatChangesCacheEntry) -> bool {
+    cached.size_bytes == item.size_bytes && cached.modified_nanos == item.modified_nanos
+}
+
+fn load_what_changes_cache() -> HashMap<String, WhatChangesCacheEntry> {
+    let Some(path) = what_changes_cache_path() else {
+        return HashMap::new();
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(error) => {
+            eprintln!("Nao foi possivel ler o cache de etiquetas: {error}");
+            return HashMap::new();
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&contents) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Cache de etiquetas invalido; sera recalculado: {error}");
+            return HashMap::new();
+        }
+    };
+    let Some(object) = value.as_object() else {
+        eprintln!("Cache de etiquetas invalido; sera recalculado.");
+        return HashMap::new();
+    };
+    object
+        .iter()
+        .filter_map(|(path, entry)| {
+            Some((
+                path.clone(),
+                WhatChangesCacheEntry {
+                    size_bytes: entry.get("size_bytes")?.as_u64()?,
+                    modified_nanos: entry.get("modified_nanos")?.as_str()?.parse().ok()?,
+                    tags: entry
+                        .get("tags")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn save_what_changes_cache(cache: &HashMap<String, WhatChangesCacheEntry>) -> Result<(), String> {
+    let Some(path) = what_changes_cache_path() else {
+        return Ok(());
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Pasta do cache de etiquetas invalida.".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let value: serde_json::Map<String, serde_json::Value> = cache
+        .iter()
+        .map(|(key, entry)| {
+            (
+                key.clone(),
+                serde_json::json!({
+                    "size_bytes": entry.size_bytes,
+                    "modified_nanos": entry.modified_nanos.to_string(),
+                    "tags": entry.tags,
+                }),
+            )
+        })
+        .collect();
+    std::fs::write(path, serde_json::Value::Object(value).to_string())
+        .map_err(|error| error.to_string())
+}
+
+fn load_tag_overrides() -> HashMap<String, Vec<String>> {
+    let Some(path) = tag_overrides_path() else {
+        return HashMap::new();
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(error) => {
+            eprintln!("Nao foi possivel ler as correcoes manuais de etiquetas: {error}");
+            return HashMap::new();
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&contents) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Arquivo de correcoes manuais de etiquetas invalido: {error}");
+            return HashMap::new();
+        }
+    };
+    let Some(object) = value.as_object() else {
+        eprintln!("Arquivo de correcoes manuais de etiquetas invalido.");
+        return HashMap::new();
+    };
+    object
+        .iter()
+        .filter_map(|(path, tags)| {
+            Some((
+                path.clone(),
+                tags.as_array()?
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|tag| WHAT_CHANGES_TAGS.contains(&tag.as_str()))
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+fn save_tag_overrides(overrides: &HashMap<String, Vec<String>>) -> Result<(), String> {
+    let Some(path) = tag_overrides_path() else {
+        return Err(
+            "LOCALAPPDATA nao esta definido; nao foi possivel salvar etiquetas.".to_owned(),
+        );
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Pasta de correcoes manuais invalida.".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let value: serde_json::Map<String, serde_json::Value> = overrides
+        .iter()
+        .map(|(key, tags)| (key.clone(), serde_json::json!(tags)))
+        .collect();
+    std::fs::write(path, serde_json::Value::Object(value).to_string())
+        .map_err(|error| error.to_string())
 }
 
 fn thumbnail_cache_path(path: &Path, cache_directory: &Path) -> PathBuf {
@@ -1490,6 +2459,13 @@ fn save_cached_thumbnail(
 }
 
 fn thumbnail_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    thumbnail_color_image_with_limit(bytes, 320)
+}
+
+fn thumbnail_color_image_with_limit(
+    bytes: &[u8],
+    maximum_dimension: u32,
+) -> Option<egui::ColorImage> {
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -1506,7 +2482,9 @@ fn thumbnail_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     {
         return None;
     }
-    let thumbnail = image.thumbnail(320, 320).to_rgba8();
+    let thumbnail = image
+        .thumbnail(maximum_dimension, maximum_dimension)
+        .to_rgba8();
     let size = [thumbnail.width() as usize, thumbnail.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(
         size,
@@ -1552,10 +2530,12 @@ fn placeholder_preview(ui: &mut egui::Ui) {
 }
 
 fn add_list_cell(ui: &mut egui::Ui, width: f32, text: &str) {
-    ui.add_sized(
-        [width, 50.0],
-        egui::Label::new(text).truncate().selectable(false),
-    );
+    let _response = ui
+        .add_sized(
+            [width, 50.0],
+            egui::Label::new(text).truncate().selectable(false),
+        )
+        .on_hover_text(text);
 }
 
 fn subfolder_label(item: &ModItem) -> &str {
@@ -1587,6 +2567,17 @@ impl eframe::App for ManagerApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_scan_events(context);
         egui::TopBottomPanel::top("filters").show(context, |ui| {
+            if self.args.demo {
+                if let Some(path) = &self.active_directory {
+                    ui.colored_label(
+                        STATE_REVIEW,
+                        format!(
+                            "DEMO segura: somente arquivos sintéticos em {}",
+                            path.parent().unwrap_or(path).display()
+                        ),
+                    );
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("Buscar");
                 ui.add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut self.search));
@@ -1608,7 +2599,7 @@ impl eframe::App for ManagerApp {
                     .selected_text(&self.state_filter)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.state_filter, "Todos".to_owned(), "Todos");
-                        for state in ["Ativo", "Desativado", "Ignorado"] {
+                        for state in ["Ativo", "Desativado", "Ignorado", "Duplicados"] {
                             ui.selectable_value(&mut self.state_filter, state.to_owned(), state);
                         }
                     });
@@ -1629,6 +2620,19 @@ impl eframe::App for ManagerApp {
                                 subfolder.to_owned(),
                                 subfolder,
                             );
+                        }
+                    });
+                ui.label("O que muda");
+                egui::ComboBox::from_id_salt("what-changes-filter")
+                    .selected_text(&self.what_changes_filter)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.what_changes_filter,
+                            "Todas".to_owned(),
+                            "Todas",
+                        );
+                        for tag in WHAT_CHANGES_TAGS {
+                            ui.selectable_value(&mut self.what_changes_filter, tag.to_owned(), tag);
                         }
                     });
                 if ui
@@ -1666,6 +2670,47 @@ impl eframe::App for ManagerApp {
                 {
                     self.open_preview(SourceState::Disabled);
                 }
+                if ui
+                    .add_enabled(
+                        !self.visible_indices_cache.is_empty(),
+                        egui::Button::new("Ativar filtro"),
+                    )
+                    .clicked()
+                {
+                    self.open_filter_preview(SourceState::Active);
+                }
+                if ui
+                    .add_enabled(
+                        !self.visible_indices_cache.is_empty(),
+                        egui::Button::new("Desativar filtro"),
+                    )
+                    .clicked()
+                {
+                    self.open_filter_preview(SourceState::Disabled);
+                }
+                if ui
+                    .add_enabled(
+                        selected_count > 0,
+                        egui::Button::new("Organizar selecionados por categoria"),
+                    )
+                    .clicked()
+                {
+                    self.open_category_preview();
+                }
+                let has_active_duplicates = self.duplicate_paths_cache.iter().any(|path| {
+                    self.items
+                        .iter()
+                        .any(|item| &item.path == path && item.source_state == SourceState::Active)
+                });
+                if ui
+                    .add_enabled(
+                        has_active_duplicates,
+                        egui::Button::new("Desativar cópias extras"),
+                    )
+                    .clicked()
+                {
+                    self.open_duplicate_preview();
+                }
                 if ui.button("Selecionar visíveis").clicked() {
                     for index in self.visible_indices_cache.iter().copied() {
                         if self.items[index].recognized {
@@ -1696,21 +2741,24 @@ impl eframe::App for ManagerApp {
             let visible = self.visible_indices_cache.len();
             let selected = self.selected.len();
             ui.horizontal(|ui| {
-                ui.label(format!("{visible} visível(is) | {selected} selecionado(s)"));
-                if self.candidate_scan_pending {
-                    ui.spinner();
-                    ui.label("Procurando pastas mods...");
-                } else if self.scan_receiver.is_some() && !self.scan_complete {
-                    ui.spinner();
-                    ui.label(format!(
-                        "Carregando ZIPs e miniaturas... {} item(ns)",
-                        self.items.len()
-                    ));
-                } else if self.scan_complete && self.active_directory.is_some() {
-                    ui.label(format!("Leitura concluida: {} ZIP(s).", self.scan_total));
-                }
+                let (active, disabled) = self.visible_state_counts();
+                ui.label(format!(
+                    "{visible} visíveis | {selected} selecionados | {active} ativos / {disabled} desativados"
+                ));
             });
+            egui::CollapsingHeader::new("Resumo por grupo")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (group, active, disabled) in self.visible_group_counts() {
+                                ui.label(format!("{group}: {active} ativos / {disabled} desativados"));
+                            }
+                        });
+                    });
+                });
         });
+        let mut manual_tag_update: Option<(PathBuf, Option<Vec<String>>)> = None;
         if self.details_open {
             egui::SidePanel::right("mod-details")
                 .default_width(340.0)
@@ -1718,145 +2766,242 @@ impl eframe::App for ManagerApp {
                 .max_width(500.0)
                 .resizable(true)
                 .show(context, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new("Detalhes do mod").heading())
-                            .selectable(false),
-                    );
-                    ui.separator();
-                    let selected_item = self.detail_path.as_ref().and_then(|path| {
-                        self.items.iter().find(|item| &item.path == path).cloned()
-                    });
-                    if let Some(item) = selected_item {
-                        self.load_thumbnail(context, &item);
-                        if let Some(texture) = self.thumbnail_cache.get(&item.path) {
-                            let size = texture.size_vec2();
-                            let scale = (320.0 / size.x.max(size.y)).min(1.0);
-                            ui.vertical_centered(|ui| {
-                                ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale));
-                            });
-                        } else {
-                            placeholder_preview(ui);
-                        }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(&item.title).strong().size(18.0))
+                            egui::Label::new(RichText::new("Detalhes do mod").heading())
                                 .selectable(false),
                         );
-                        ui.add(
-                            egui::Label::new(format!(
-                                "por {}",
-                                item.author.as_deref().unwrap_or("—")
-                            ))
-                            .selectable(false),
-                        );
-                        ui.add(
-                            egui::Label::new(format!(
-                                "Versão: {}",
-                                item.version.as_deref().unwrap_or("—")
-                            ))
-                            .selectable(false),
-                        );
-                        ui.add(
-                            egui::Label::new(format!(
-                                "Tagline: {}",
-                                item.tag_line
-                                    .as_deref()
-                                    .filter(|tag_line| !tag_line.trim().is_empty())
-                                    .unwrap_or("—")
-                            ))
-                            .selectable(false),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            for tag in &item.tags {
-                                egui::Frame::default()
-                                    .fill(Color32::from_rgb(230, 235, 242))
-                                    .rounding(egui::Rounding::same(6.0))
-                                    .inner_margin(egui::Margin::symmetric(7.0, 3.0))
-                                    .show(ui, |ui| {
-                                        ui.add(egui::Label::new(tag).selectable(false));
-                                    });
-                            }
+                        ui.separator();
+                        let selected_item = self.detail_path.as_ref().and_then(|path| {
+                            self.items.iter().find(|item| &item.path == path).cloned()
                         });
-                        ui.separator();
-                        ui.add(egui::Label::new("Descrição").selectable(false));
-                        let mut description = if item.description.trim().is_empty() {
-                            "—".to_owned()
-                        } else {
-                            item.description.clone()
-                        };
-                        egui::ScrollArea::vertical()
-                            .id_salt("mod-description")
-                            .max_height(150.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut description)
-                                        .interactive(false)
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(5),
-                                );
-                            });
-                        ui.separator();
-                        egui::Grid::new("mod-properties")
-                            .num_columns(2)
-                            .striped(true)
-                            .show(ui, |ui| {
-                                property_row(ui, "Categoria", &item.category);
-                                property_row(ui, "Estado", item.state.label());
-                                property_row(ui, "Subpasta", subfolder_label(&item));
-                                property_row(ui, "Tamanho", &format_size(item.size_bytes));
-                                property_row(
-                                    ui,
-                                    "Modificado",
-                                    item.modified.as_deref().unwrap_or("—"),
-                                );
-                                property_row(ui, "Entradas ZIP", &item.zip_entries.to_string());
-                                property_row(
-                                    ui,
-                                    "Resource version",
-                                    item.resource_version.as_deref().unwrap_or("—"),
-                                );
-                                property_row(
-                                    ui,
-                                    "Última atualização",
-                                    item.last_update.as_deref().unwrap_or("—"),
-                                );
-                            });
-                        ui.add(
-                            egui::Label::new(item.path.display().to_string())
-                                .selectable(false)
-                                .wrap(),
-                        );
-                        if ui.button("Copiar caminho").clicked() {
-                            context.copy_text(item.path.display().to_string());
-                            self.toast = Some("Caminho copiado.".to_owned());
-                        }
-                    } else {
-                        ui.add(
-                            egui::Label::new("Selecione um mod para ver os detalhes")
+                        if let Some(item) = selected_item {
+                            self.load_thumbnail(context, &item);
+                            if let Some(texture) = self.detail_thumbnail_cache.get(&item.path) {
+                                let size = texture.size_vec2();
+                                let scale = (ui.available_width() / size.x.max(1.0)).min(1.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Image::new(texture).fit_to_exact_size(size * scale),
+                                    );
+                                });
+                            } else if let Some(texture) = self.thumbnail_cache.get(&item.path) {
+                                let size = texture.size_vec2();
+                                let scale = (320.0 / size.x.max(size.y)).min(1.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Image::new(texture).fit_to_exact_size(size * scale),
+                                    );
+                                });
+                            } else {
+                                placeholder_preview(ui);
+                            }
+                            if !self.detail_thumbnail_missing.contains(&item.path) {
+                                let button = if self.detail_thumbnail_loading.contains(&item.path) {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("Carregando imagem maior..."),
+                                    )
+                                } else if self.detail_thumbnail_cache.contains_key(&item.path) {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new("Imagem em resolução maior"),
+                                    )
+                                } else {
+                                    ui.button("Carregar imagem em resolução maior")
+                                };
+                                if button.clicked() {
+                                    self.request_detail_thumbnail(context, &item);
+                                }
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(&item.title).strong().size(18.0))
+                                    .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "por {}",
+                                    item.author.as_deref().unwrap_or("—")
+                                ))
                                 .selectable(false),
-                        );
-                    }
+                            );
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "Versão: {}",
+                                    item.version.as_deref().unwrap_or("—")
+                                ))
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "Tagline: {}",
+                                    item.tag_line
+                                        .as_deref()
+                                        .filter(|tag_line| !tag_line.trim().is_empty())
+                                        .unwrap_or("—")
+                                ))
+                                .selectable(false),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for tag in &item.tags {
+                                    egui::Frame::default()
+                                        .fill(Color32::from_rgb(230, 235, 242))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(tag).selectable(false));
+                                        });
+                                }
+                            });
+                            ui.separator();
+                            ui.add(
+                                egui::Label::new(RichText::new("O que muda").strong())
+                                    .selectable(false),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for tag in &item.what_changes {
+                                    egui::Frame::default()
+                                        .fill(Color32::from_rgb(223, 239, 230))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(tag).selectable(false));
+                                        });
+                                }
+                            });
+                            let mut edited_tags = item.what_changes.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                for tag in WHAT_CHANGES_TAGS {
+                                    let mut checked = edited_tags.iter().any(|value| value == tag);
+                                    if ui.checkbox(&mut checked, tag).changed() {
+                                        if checked {
+                                            edited_tags.push(tag.to_owned());
+                                        } else {
+                                            edited_tags.retain(|value| value != tag);
+                                        }
+                                    }
+                                }
+                            });
+                            let canonical_tags: Vec<_> = WHAT_CHANGES_TAGS
+                                .iter()
+                                .filter(|tag| edited_tags.iter().any(|value| value == **tag))
+                                .map(|tag| (*tag).to_owned())
+                                .collect();
+                            if canonical_tags != item.what_changes {
+                                manual_tag_update = Some((item.path.clone(), Some(canonical_tags)));
+                            }
+                            if ui.button("Restaurar etiquetas automáticas").clicked() {
+                                manual_tag_update = Some((item.path.clone(), None));
+                            }
+                            if !item.dependencies.is_empty() {
+                                ui.label(format!(
+                                    "Dependências declaradas: {}",
+                                    item.dependencies.join(", ")
+                                ));
+                            }
+                            ui.separator();
+                            ui.add(egui::Label::new("Descrição").selectable(false));
+                            let mut description = if item.description.trim().is_empty() {
+                                "—".to_owned()
+                            } else {
+                                item.description.clone()
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt("mod-description")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut description)
+                                            .interactive(false)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(5),
+                                    );
+                                });
+                            ui.separator();
+                            egui::Grid::new("mod-properties")
+                                .num_columns(2)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    property_row(ui, "Categoria", &item.category);
+                                    property_row(ui, "Estado", item.state.label());
+                                    property_row(ui, "Subpasta", subfolder_label(&item));
+                                    property_row(ui, "Tamanho", &format_size(item.size_bytes));
+                                    property_row(
+                                        ui,
+                                        "Modificado",
+                                        item.modified.as_deref().unwrap_or("—"),
+                                    );
+                                    property_row(ui, "Entradas ZIP", &item.zip_entries.to_string());
+                                    property_row(
+                                        ui,
+                                        "Resource version",
+                                        item.resource_version.as_deref().unwrap_or("—"),
+                                    );
+                                    property_row(
+                                        ui,
+                                        "Última atualização",
+                                        item.last_update.as_deref().unwrap_or("—"),
+                                    );
+                                });
+                            ui.add(
+                                egui::Label::new(item.path.display().to_string())
+                                    .selectable(false)
+                                    .wrap(),
+                            );
+                            if ui.button("Copiar caminho").clicked() {
+                                context.copy_text(item.path.display().to_string());
+                                self.toast = Some("Caminho copiado.".to_owned());
+                            }
+                        } else {
+                            ui.add(
+                                egui::Label::new("Selecione um mod para ver os detalhes")
+                                    .selectable(false),
+                            );
+                        }
+                    });
                 });
+        }
+        if let Some((path, tags)) = manual_tag_update {
+            self.update_manual_tags(&path, tags);
         }
         egui::CentralPanel::default().show(context, |ui| {
             if let Some(error) = &self.scan_error {
                 ui.colored_label(STATE_IGNORED, error);
             }
+            if self.candidate_scan_pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Procurando pastas mods...");
+                });
+            } else if self.scan_receiver.is_some() && !self.scan_complete {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Carregando ZIPs e miniaturas... {} item(ns)",
+                        self.items.len()
+                    ));
+                });
+            } else if self.scan_complete && self.active_directory.is_some() {
+                ui.label(format!("Leitura concluída: {} ZIP(s).", self.scan_total));
+            }
             if self.active_directory.is_none() {
                 self.show_folder_picker(ui);
                 return;
             }
-            let duplicates = self.duplicate_names_cache.clone();
+            let duplicates = self.duplicate_paths_cache.clone();
             let visible = self.visible_indices_cache.clone();
+            let column_widths = self.column_widths;
             ui.horizontal(|ui| {
                 ui.add_sized([22.0, 20.0], egui::Label::new(""));
                 ui.add_sized([40.0, 20.0], egui::Label::new("Prévia"));
-                self.sort_header(ui, "Mod", SortColumn::Title, 170.0);
-                self.sort_header(ui, "Autor", SortColumn::Author, 88.0);
-                self.sort_header(ui, "Versão", SortColumn::Version, 65.0);
-                self.sort_header(ui, "Categoria", SortColumn::Category, 100.0);
-                self.sort_header(ui, "Subpasta", SortColumn::Subfolder, 110.0);
-                self.sort_header(ui, "Estado", SortColumn::State, 112.0);
-                self.sort_header(ui, "Tamanho", SortColumn::Size, 70.0);
+                self.sort_header(ui, "Mod", SortColumn::Title, 0);
+                self.sort_header(ui, "Autor", SortColumn::Author, 1);
+                self.sort_header(ui, "Versão", SortColumn::Version, 2);
+                self.sort_header(ui, "Categoria", SortColumn::Category, 3);
+                self.sort_header(ui, "Subpasta", SortColumn::Subfolder, 4);
+                self.sort_header(ui, "O que muda", SortColumn::WhatChanges, 5);
+                self.sort_header(ui, "Estado", SortColumn::State, 6);
+                self.sort_header(ui, "Tamanho", SortColumn::Size, 7);
             });
             ui.separator();
             if visible.is_empty() && self.scan_complete {
@@ -1872,7 +3017,7 @@ impl eframe::App for ManagerApp {
                     let item = self.items[item_index].clone();
                     visible_thumbnail_paths.insert(item.path.clone());
                     let is_selected = self.selected.contains(&item.path);
-                    let duplicate = duplicates.contains(&item.name.to_lowercase());
+                    let duplicate = duplicates.contains(&item.path);
                     let is_detail = self.detail_path.as_ref() == Some(&item.path);
                     let fill = if duplicate {
                         CONFLICT_BACKGROUND
@@ -1923,11 +3068,11 @@ impl eframe::App for ManagerApp {
                                 draw_placeholder(ui, image_rect);
                             }
                             ui.allocate_ui_with_layout(
-                                egui::vec2(170.0, 50.0),
+                                egui::vec2(column_widths[0], 50.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.add_sized(
-                                        [170.0, 26.0],
+                                        [column_widths[0], 26.0],
                                         egui::Label::new(
                                             RichText::new(truncate_text(&item.title, 30)).strong(),
                                         )
@@ -1944,20 +3089,34 @@ impl eframe::App for ManagerApp {
                                         .truncate()
                                         .selectable(false),
                                     )
-                                    .on_hover_text(item.path.display().to_string());
+                                    .on_hover_text(format!(
+                                        "{}\n{}\n{}",
+                                        item.title,
+                                        item.name,
+                                        item.path.display()
+                                    ));
                                 },
                             );
-                            add_list_cell(ui, 88.0, item.author.as_deref().unwrap_or("—"));
-                            add_list_cell(ui, 65.0, item.version.as_deref().unwrap_or("—"));
-                            add_list_cell(ui, 100.0, &item.category);
-                            add_list_cell(ui, 110.0, subfolder_label(&item));
+                            add_list_cell(
+                                ui,
+                                column_widths[1],
+                                item.author.as_deref().unwrap_or("—"),
+                            );
+                            add_list_cell(
+                                ui,
+                                column_widths[2],
+                                item.version.as_deref().unwrap_or("—"),
+                            );
+                            add_list_cell(ui, column_widths[3], &item.category);
+                            add_list_cell(ui, column_widths[4], subfolder_label(&item));
+                            add_list_cell(ui, column_widths[5], &item.what_changes.join(", "));
                             let state_color = match item.state {
                                 ModState::Active => STATE_ACTIVE,
                                 ModState::Disabled => STATE_DISABLED,
                                 ModState::Ignored => STATE_IGNORED,
                             };
                             let state_response = ui.add_sized(
-                                [112.0, 50.0],
+                                [column_widths[6], 50.0],
                                 egui::Label::new(
                                     RichText::new(item.state.label()).color(state_color),
                                 )
@@ -1965,13 +3124,15 @@ impl eframe::App for ManagerApp {
                                 .selectable(false),
                             );
                             if duplicate {
-                                state_response.on_hover_text("Mesmo nome existe na outra pasta");
+                                state_response.on_hover_text(
+                                    "Duplicado confirmado por nome, tamanho, hash e comparação dos bytes.",
+                                );
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_sized(
-                                        [70.0, 50.0],
+                                        [column_widths[7], 50.0],
                                         egui::Label::new(format_size(item.size_bytes))
                                             .selectable(false),
                                     );
@@ -1992,6 +3153,11 @@ impl eframe::App for ManagerApp {
             self.thumbnail_cache.retain(|path, _| {
                 visible_thumbnail_paths.contains(path)
                     || (self.details_open && detail_path == Some(path))
+            });
+            let detail_is_open = self.details_open;
+            let selected_detail = detail_path.cloned();
+            self.detail_thumbnail_cache.retain(|path, _| {
+                detail_is_open && selected_detail.as_ref() == Some(path)
             });
         });
         if let Some(preview) = &mut self.preview {
@@ -2022,6 +3188,28 @@ impl eframe::App for ManagerApp {
                             "Revise a previa. Para mover os {} arquivo(s), digite exatamente SIM.",
                             preview.plans.iter().filter(|plan| !plan.same_path).count()
                         ));
+                    }
+                    if !preview.dependency_warnings.is_empty() {
+                        ui.separator();
+                        ui.colored_label(
+                            STATE_REVIEW,
+                            "Esta biblioteca pode ser usada por outros mods ativos:",
+                        );
+                        for (name, explicit) in &preview.dependency_warnings {
+                            ui.label(format!(
+                                "{} — {}",
+                                name,
+                                if *explicit {
+                                    "dependência declarada no info.json"
+                                } else {
+                                    "possível dependência por correspondência de metadados"
+                                }
+                            ));
+                        }
+                        ui.checkbox(
+                            &mut preview.dependency_confirmed,
+                            "Confirmo que revisei os mods dependentes listados.",
+                        );
                     }
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         egui::Grid::new("preview-grid")
@@ -2062,7 +3250,9 @@ impl eframe::App for ManagerApp {
                             );
                             if ui
                                 .add_enabled(
-                                    preview.confirmation == "SIM",
+                                    preview.confirmation == "SIM"
+                                        && (preview.dependency_warnings.is_empty()
+                                            || preview.dependency_confirmed),
                                     egui::Button::new("Confirmar"),
                                 )
                                 .clicked()
@@ -2170,6 +3360,71 @@ fn action_label(action: SourceState) -> &'static str {
     }
 }
 
+fn dependency_warnings(
+    items: &[ModItem],
+    plans: &[PlannedMove],
+    action: SourceState,
+) -> Vec<(String, bool)> {
+    if action != SourceState::Disabled {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    for plan in plans
+        .iter()
+        .filter(|plan| plan.item.what_changes.iter().any(|tag| tag == "Biblioteca"))
+    {
+        let aliases: Vec<String> = [
+            plan.item.name.as_str(),
+            plan.item.title.as_str(),
+            plan.item
+                .name
+                .strip_suffix(".zip")
+                .unwrap_or(&plan.item.name),
+        ]
+        .into_iter()
+        .map(normalize_dependency_match)
+        .filter(|alias| alias.chars().count() >= 4)
+        .collect();
+        for item in items.iter().filter(|item| {
+            item.state == ModState::Active && item.path != plan.item.path && item.recognized
+        }) {
+            let explicit = item.dependencies.iter().any(|dependency| {
+                let dependency = normalize_dependency_match(dependency);
+                aliases.iter().any(|alias| {
+                    dependency == *alias
+                        || dependency.contains(alias)
+                        || alias.contains(&dependency)
+                })
+            });
+            let possible = item.dependencies.is_empty()
+                && aliases.iter().any(|alias| {
+                    [
+                        item.name.as_str(),
+                        item.title.as_str(),
+                        item.description.as_str(),
+                        item.tags.join(" ").as_str(),
+                    ]
+                    .iter()
+                    .any(|text| normalize_dependency_match(text).contains(alias))
+                });
+            if explicit || possible {
+                warnings.push((item.name.clone(), explicit));
+            }
+        }
+    }
+    warnings.sort_by_key(|(name, explicit)| (!explicit, name.to_lowercase()));
+    warnings.dedup();
+    warnings
+}
+
+fn normalize_dependency_match(value: &str) -> String {
+    fold_search(value)
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn truncate_path(path: &Path, max_chars: usize) -> String {
     let text = path.display().to_string();
     if text.chars().count() <= max_chars {
@@ -2217,6 +3472,182 @@ mod tests {
         std::fs::create_dir_all(directory).expect("zip directory");
         create_zip(&directory.join(name), &[("vehicles/car/main.dae", b"")])
             .expect("recognized zip");
+    }
+
+    #[test]
+    fn demo_fixtures_are_isolated_and_include_feature_examples() {
+        let root = temp_dir();
+        let (mods, disabled) = create_demo_fixtures(&root).expect("demo fixtures");
+        assert!(validate_disabled_path(&mods, &disabled).is_ok());
+        assert!(root.join("appdata").is_dir());
+        let (candidates, errors) = collect_zip_candidates(&mods, &disabled);
+        assert!(errors.is_empty());
+        assert_eq!(candidates.len(), 6);
+
+        let mut items = Vec::new();
+        for candidate in candidates {
+            let mut item =
+                beamng_mods::inspect_mod_with_source(&candidate.path, candidate.source_state)
+                    .expect("inspect demo ZIP");
+            item.subfolder = candidate.subfolder;
+            items.push(item);
+        }
+        assert_eq!(duplicate_groups(&items).len(), 1);
+        let duplicate_items: Vec<_> = items
+            .iter()
+            .filter(|item| item.name == "duplicate.zip")
+            .collect();
+        assert_eq!(duplicate_items.len(), 2);
+        assert!(duplicate_items
+            .iter()
+            .all(|item| item.what_changes.iter().any(|tag| tag == "UI")));
+        assert!(items
+            .iter()
+            .any(|item| item.what_changes.iter().any(|tag| tag == "UI")));
+        assert!(items
+            .iter()
+            .any(|item| item.dependencies.iter().any(|dep| dep == "Demo Library")));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn recursive_report_includes_nested_disabled_and_unreadable_archives() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        let disabled = root.join("mods-desativados");
+        let duplicate_source = root.join("duplicate-source.zip");
+        create_zip(
+            &duplicate_source,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"tags":["UI","graphics","map"]}"#,
+            )],
+        )
+        .expect("duplicate source");
+        let active_duplicate = active.join("nested").join("duplicate.zip");
+        let disabled_duplicate = disabled.join("nested").join("duplicate.zip");
+        std::fs::create_dir_all(active_duplicate.parent().expect("active parent"))
+            .expect("active directory");
+        std::fs::create_dir_all(disabled_duplicate.parent().expect("disabled parent"))
+            .expect("disabled directory");
+        std::fs::copy(&duplicate_source, &active_duplicate).expect("active duplicate");
+        std::fs::copy(&duplicate_source, &disabled_duplicate).expect("disabled duplicate");
+        std::fs::write(active.join("unreadable.zip"), b"not a zip").expect("invalid archive");
+
+        let candidates =
+            collect_recursive_zip_candidates(&active, &disabled).expect("recursive candidates");
+        assert_eq!(candidates.len(), 3);
+        let entries = inspect_report_candidates(candidates);
+        assert!(entries
+            .iter()
+            .filter_map(|entry| entry.item.as_ref())
+            .filter(|item| item.name == "duplicate.zip")
+            .all(|item| item.what_changes.len() == 3));
+        let report = render_tag_report(&entries);
+        assert!(report.contains("Ativa/nested"));
+        assert!(report.contains("Desativados/nested"));
+        assert!(report.contains("tags info.json: UI, graphics, map"));
+        assert!(report.contains("ZIP ilegivel:"));
+        assert!(report.contains("DUPLICADOS EXATOS"));
+        assert!(report.contains("duplicate.zip ("));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn warns_about_declared_and_possible_dependencies_before_disabling_library() {
+        let root = temp_dir();
+        let library_path = root.join("shared-library.zip");
+        let declared_path = root.join("declared.zip");
+        let possible_path = root.join("possible.zip");
+        create_zip(
+            &library_path,
+            &[(
+                "mod_info/library/info.json",
+                br#"{"title":"Shared Library","tags":["library"]}"#,
+            )],
+        )
+        .expect("library zip");
+        create_zip(
+            &declared_path,
+            &[(
+                "mod_info/declared/info.json",
+                br#"{"title":"Declared Mod","dependencies":["shared library"]}"#,
+            )],
+        )
+        .expect("declared zip");
+        create_zip(
+            &possible_path,
+            &[(
+                "mod_info/possible/info.json",
+                br#"{"title":"Shared Library Extension"}"#,
+            )],
+        )
+        .expect("possible zip");
+        let library = beamng_mods::inspect_mod(&library_path).expect("inspect library");
+        let declared = beamng_mods::inspect_mod(&declared_path).expect("inspect declared");
+        let possible = beamng_mods::inspect_mod(&possible_path).expect("inspect possible");
+        assert_eq!(declared.dependencies, ["shared library"]);
+        let plan = PlannedMove {
+            item: library.clone(),
+            destination: root.join("mods-desativados").join("shared-library.zip"),
+            status: "Mover".to_owned(),
+            conflict: false,
+            same_path: false,
+        };
+        let warnings = dependency_warnings(
+            &[library, declared, possible],
+            &[plan],
+            SourceState::Disabled,
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                ("declared.zip".to_owned(), true),
+                ("possible.zip".to_owned(), false)
+            ]
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn tag_cache_is_invalidated_by_size_or_modification_time() {
+        let mut item = ModItem {
+            path: PathBuf::from("cached.zip"),
+            subfolder: None,
+            name: "cached.zip".to_owned(),
+            title: "cached".to_owned(),
+            has_title_metadata: false,
+            author: None,
+            version: None,
+            tag_line: None,
+            description: String::new(),
+            tags: Vec::new(),
+            what_changes: vec!["UI".to_owned()],
+            what_changes_evidence: Vec::new(),
+            dependencies: Vec::new(),
+            resource_version: None,
+            last_update: None,
+            size_bytes: 20,
+            modified: None,
+            modified_nanos: 100,
+            zip_entries: 0,
+            category: "Outros".to_owned(),
+            state: ModState::Active,
+            source_state: SourceState::Active,
+            recognized: true,
+            evidence: String::new(),
+        };
+        let cached = WhatChangesCacheEntry {
+            size_bytes: 20,
+            modified_nanos: 100,
+            tags: vec!["UI".to_owned()],
+        };
+        assert!(cached_tags_match(&item, &cached));
+        item.modified_nanos += 1;
+        assert!(!cached_tags_match(&item, &cached));
+        item.modified_nanos = cached.modified_nanos;
+        item.size_bytes += 1;
+        assert!(!cached_tags_match(&item, &cached));
     }
 
     #[test]

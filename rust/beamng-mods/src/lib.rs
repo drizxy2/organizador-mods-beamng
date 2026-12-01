@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +32,15 @@ pub const MANAGED_FOLDERS: [&str; 9] = [
 ];
 pub const MAX_METADATA_BYTES: u64 = 1_048_576;
 const MAX_INFO_JSON_FILES: usize = 5;
+pub const WHAT_CHANGES_TAGS: [&str; 7] = [
+    "UI",
+    "Gráfico",
+    "Mecânica",
+    "Biblioteca",
+    "Veículo",
+    "Mapa",
+    "Som",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModState {
@@ -85,10 +95,14 @@ pub struct ModItem {
     pub tag_line: Option<String>,
     pub description: String,
     pub tags: Vec<String>,
+    pub what_changes: Vec<String>,
+    pub what_changes_evidence: Vec<String>,
+    pub dependencies: Vec<String>,
     pub resource_version: Option<String>,
     pub last_update: Option<String>,
     pub size_bytes: u64,
     pub modified: Option<String>,
+    pub modified_nanos: u128,
     pub zip_entries: usize,
     pub category: String,
     pub state: ModState,
@@ -127,6 +141,7 @@ struct Metadata {
     message: Vec<String>,
     description: Vec<String>,
     tags: Vec<String>,
+    dependencies: Vec<String>,
     resource_version: Vec<String>,
     last_update: Vec<String>,
     category_title: Vec<String>,
@@ -333,10 +348,26 @@ fn inspect_mod_for_source_with_thumbnail(
         tag_line: first_value(&data.metadata.tag_line),
         description,
         tags: data.metadata.tags,
+        what_changes: classify_what_changes(&data.paths, &data.classification_metadata),
+        what_changes_evidence: collect_what_changes_evidence(
+            &data.paths,
+            &data.classification_metadata,
+        ),
+        dependencies: if data.metadata.dependencies.is_empty() {
+            data.vehicle_metadata.dependencies
+        } else {
+            data.metadata.dependencies
+        },
         resource_version: first_value(&data.metadata.resource_version),
         last_update: first_value(&data.metadata.last_update),
         size_bytes: file_metadata.len(),
         modified: file_metadata.modified().ok().map(format_system_time),
+        modified_nanos: file_metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default(),
         zip_entries: data.zip_entries,
         category,
         state: ModState::from_source(source_state, data.recognized),
@@ -548,6 +579,7 @@ fn read_archive(
                 append_classification_metadata(&value, &mut classification_metadata);
             } else if is_vehicle_info_json(&normalized) {
                 append_metadata(&value, &mut vehicle_metadata, false);
+                append_metadata_tags(&value, &mut classification_metadata);
             } else {
                 append_classification_metadata(&value, &mut classification_metadata);
             }
@@ -777,6 +809,7 @@ fn append_metadata(value: &Value, metadata: &mut Metadata, full: bool) {
         append_text(value, "username", &mut metadata.author);
     }
     append_text(value, "description", &mut metadata.description);
+    append_metadata_tags(value, metadata);
     if !full {
         clean_descriptions(&mut metadata.description);
         return;
@@ -799,6 +832,22 @@ fn append_metadata(value: &Value, metadata: &mut Metadata, full: bool) {
     append_text(value, "resource_version", &mut metadata.resource_version);
     append_text(value, "last_update", &mut metadata.last_update);
     append_text(value, "category_title", &mut metadata.category_title);
+    metadata
+        .tags
+        .iter_mut()
+        .for_each(|tag| *tag = tag.trim().to_owned());
+    clean_descriptions(&mut metadata.description);
+}
+
+fn append_classification_metadata(value: &Value, metadata: &mut Metadata) {
+    append_text(value, "title", &mut metadata.title);
+    append_text(value, "tag_line", &mut metadata.tag_line);
+    append_text(value, "message", &mut metadata.message);
+    append_text(value, "category_title", &mut metadata.category_title);
+    append_metadata_tags(value, metadata);
+}
+
+fn append_metadata_tags(value: &Value, metadata: &mut Metadata) {
     if let Some(tags) = json_value(value, "tags") {
         match tags {
             Value::String(text) => metadata.tags.extend(
@@ -817,18 +866,258 @@ fn append_metadata(value: &Value, metadata: &mut Metadata, full: bool) {
             _ => {}
         }
     }
-    metadata
-        .tags
-        .iter_mut()
-        .for_each(|tag| *tag = tag.trim().to_owned());
-    clean_descriptions(&mut metadata.description);
+    for key in ["dependencies", "depends", "requires", "dependency"] {
+        if let Some(value) = json_value(value, key) {
+            append_dependency_values(value, &mut metadata.dependencies);
+        }
+    }
 }
 
-fn append_classification_metadata(value: &Value, metadata: &mut Metadata) {
-    append_text(value, "title", &mut metadata.title);
-    append_text(value, "tag_line", &mut metadata.tag_line);
-    append_text(value, "message", &mut metadata.message);
-    append_text(value, "category_title", &mut metadata.category_title);
+fn append_dependency_values(value: &Value, output: &mut Vec<String>) {
+    match value {
+        Value::String(value) => output.extend(
+            value
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|dependency| !dependency.is_empty())
+                .map(str::to_owned),
+        ),
+        Value::Array(values) => {
+            for value in values {
+                match value {
+                    Value::Object(object) => {
+                        for desired_key in ["name", "id", "mod", "dependency"] {
+                            if let Some(value) = object.iter().find_map(|(key, value)| {
+                                key.eq_ignore_ascii_case(desired_key).then_some(value)
+                            }) {
+                                if let Some(text) = value_as_text(value) {
+                                    if !text.trim().is_empty() {
+                                        output.push(text.trim().to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(text) = value_as_text(value) {
+                            if !text.trim().is_empty() {
+                                output.push(text.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Value::Object(object) => {
+            for (key, value) in object {
+                if key.eq_ignore_ascii_case("name")
+                    || key.eq_ignore_ascii_case("id")
+                    || key.eq_ignore_ascii_case("mod")
+                    || key.eq_ignore_ascii_case("dependency")
+                {
+                    if let Some(text) = value_as_text(value) {
+                        if !text.trim().is_empty() {
+                            output.push(text.trim().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    output.sort_by_key(|value| value.to_lowercase());
+    output.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+}
+
+fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
+    let mut labels = HashSet::new();
+    let mut library_signal = false;
+    for tag in &metadata.tags {
+        let value = tag.to_lowercase();
+        let tokens = words(&value);
+        for (needles, label) in [
+            (&["ui", "hud", "interface", "interfaz"][..], "UI"),
+            (
+                &["graphic", "graphics", "gráfico", "grafico", "visual"][..],
+                "Gráfico",
+            ),
+            (
+                &["mechanic", "mechanics", "mecânica", "mecanica", "gameplay"][..],
+                "Mecânica",
+            ),
+            (&["library", "biblioteca", "dependency"][..], "Biblioteca"),
+            (
+                &["vehicle", "vehicles", "car", "veículo", "veiculo"][..],
+                "Veículo",
+            ),
+            (&["map", "maps", "mapa", "pista"][..], "Mapa"),
+            (&["sound", "audio", "som", "sons"][..], "Som"),
+        ] {
+            if needles
+                .iter()
+                .any(|needle| tokens.iter().any(|token| token == needle))
+            {
+                if label == "Biblioteca" {
+                    library_signal = true;
+                } else {
+                    labels.insert(label);
+                }
+            }
+        }
+    }
+    for raw_path in paths {
+        let path = raw_path.to_lowercase();
+        if path.starts_with("ui/") || path.starts_with("lua/ge/extensions/ui/") {
+            labels.insert("UI");
+        }
+        if path.starts_with("art/")
+            || path.contains("/art/")
+            || path.starts_with("lua/ge/extensions/graphics/")
+            || path
+                .split('/')
+                .any(|part| matches!(part, "postfx" | "shaders" | "reshade"))
+        {
+            labels.insert("Gráfico");
+        }
+        if path.starts_with("lua/vehicle/")
+            || (path.starts_with("lua/ge/extensions/")
+                && !path.starts_with("lua/ge/extensions/ui/"))
+            || path.starts_with("gameplay/")
+        {
+            labels.insert("Mecânica");
+        }
+        if path.starts_with("vehicles/common/")
+            || path.starts_with("lua/common/")
+            || (path.starts_with("lua/ge/extensions/")
+                && !path.starts_with("lua/ge/extensions/ui/"))
+        {
+            library_signal = true;
+        }
+        if path.starts_with("vehicles/")
+            && path != "vehicles/"
+            && !path.starts_with("vehicles/common/")
+        {
+            labels.insert("Veículo");
+        }
+        if path.starts_with("levels/") || path.starts_with("gameplay/missions/") {
+            labels.insert("Mapa");
+        }
+        if path.contains("/art/sound/")
+            || path.starts_with("art/sound/")
+            || [".wav", ".ogg", ".mp3", ".flac"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+        {
+            labels.insert("Som");
+        }
+    }
+    let has_own_content = ["UI", "Gráfico", "Veículo", "Mapa", "Som"]
+        .iter()
+        .any(|label| labels.contains(label));
+    if library_signal && !has_own_content {
+        labels.insert("Biblioteca");
+    }
+    WHAT_CHANGES_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| labels.contains(tag))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn collect_what_changes_evidence(paths: &[String], metadata: &Metadata) -> Vec<String> {
+    let mut evidence = Vec::new();
+    let tags: Vec<_> = metadata
+        .tags
+        .iter()
+        .filter(|tag| !tag.trim().is_empty())
+        .take(8)
+        .cloned()
+        .collect();
+    if !tags.is_empty() {
+        evidence.push(format!("tags info.json: {}", tags.join(", ")));
+    }
+    let paths: Vec<_> = paths
+        .iter()
+        .filter(|path| path.as_str() != "vehicles/")
+        .take(8)
+        .cloned()
+        .collect();
+    if !paths.is_empty() {
+        evidence.push(format!("caminhos internos: {}", paths.join(", ")));
+    }
+    evidence
+}
+
+pub fn duplicate_groups(items: &[ModItem]) -> Vec<Vec<PathBuf>> {
+    let mut candidates: HashMap<(String, u64), Vec<&ModItem>> = HashMap::new();
+    for item in items.iter().filter(|item| item.recognized) {
+        candidates
+            .entry((item.name.to_lowercase(), item.size_bytes))
+            .or_default()
+            .push(item);
+    }
+    candidates
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .flat_map(|group| {
+            let mut by_hash: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+            for item in group {
+                if let Ok(hash) = hash_file(&item.path) {
+                    by_hash.entry(hash).or_default().push(item.path.clone());
+                }
+            }
+            by_hash
+                .into_values()
+                .filter(|paths| paths.len() > 1)
+                .filter(|paths| {
+                    paths
+                        .iter()
+                        .skip(1)
+                        .all(|path| files_equal(&paths[0], path).unwrap_or(false))
+                })
+                .map(|mut paths| {
+                    paths.sort();
+                    paths
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
+    let mut left = File::open(left).map_err(|error| error.to_string())?;
+    let mut right = File::open(right).map_err(|error| error.to_string())?;
+    let mut left_buffer = [0; 64 * 1024];
+    let mut right_buffer = [0; 64 * 1024];
+    loop {
+        let left_count = left
+            .read(&mut left_buffer)
+            .map_err(|error| error.to_string())?;
+        let right_count = right
+            .read(&mut right_buffer)
+            .map_err(|error| error.to_string())?;
+        if left_count != right_count || left_buffer[..left_count] != right_buffer[..right_count] {
+            return Ok(false);
+        }
+        if left_count == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn hash_file(path: &Path) -> Result<u64, String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let bytes = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if bytes == 0 {
+            break;
+        }
+        buffer[..bytes].hash(&mut hasher);
+    }
+    Ok(hasher.finish())
 }
 
 fn clean_descriptions(descriptions: &mut [String]) {
@@ -1528,10 +1817,14 @@ mod tests {
             tag_line: None,
             description: String::new(),
             tags: Vec::new(),
+            what_changes: Vec::new(),
+            what_changes_evidence: Vec::new(),
+            dependencies: Vec::new(),
             resource_version: None,
             last_update: None,
             size_bytes: 0,
             modified: None,
+            modified_nanos: 0,
             zip_entries: 0,
             category: "Outros".to_owned(),
             state: ModState::from_source(source, true),
@@ -1622,6 +1915,155 @@ mod tests {
         assert_eq!(info.resource_version.as_deref(), Some("42"));
         assert_eq!(info.last_update.as_deref(), Some("2024-02-01"));
         assert_eq!(info.zip_entries, 1);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn classifies_what_changes_from_synthetic_zip_paths_and_info_metadata() {
+        let root = temp_dir();
+        let paths_archive = root.join("path-tags.zip");
+        create_zip(
+            &paths_archive,
+            &[
+                ("ui/modules/example.js", b""),
+                ("vehicles/common/shared.jbeam", b""),
+                ("vehicles/car/main.dae", b""),
+                ("lua/vehicle/extensions/test.lua", b""),
+                ("art/sound/engine.ogg", b""),
+                ("levels/test/main.level.json", b""),
+            ],
+        )
+        .expect("paths zip");
+        let paths_item = inspect_mod(&paths_archive).expect("inspect paths");
+        assert_eq!(
+            paths_item.what_changes,
+            ["UI", "Gráfico", "Mecânica", "Veículo", "Mapa", "Som"].map(str::to_owned)
+        );
+
+        let metadata_archive = root.join("metadata-tags.zip");
+        create_zip(
+            &metadata_archive,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"tags":["UI","graphics"],"dependencies":["SharedLib"]}"#,
+            )],
+        )
+        .expect("metadata zip");
+        let metadata_item = inspect_mod(&metadata_archive).expect("inspect metadata");
+        assert_eq!(metadata_item.what_changes, ["UI", "Gráfico"]);
+        assert_eq!(metadata_item.dependencies, ["SharedLib"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn library_label_requires_library_evidence_without_own_content() {
+        let root = temp_dir();
+        let dependency_only = root.join("dependency-only.zip");
+        create_zip(
+            &dependency_only,
+            &[(
+                "mod_info/test/info.json",
+                br#"{"dependencies":["SharedLib"]}"#,
+            )],
+        )
+        .expect("dependency-only zip");
+        let dependency_item = inspect_mod(&dependency_only).expect("inspect dependency-only");
+        assert!(dependency_item.what_changes.is_empty());
+
+        let library_with_vehicle = root.join("library-with-vehicle.zip");
+        create_zip(
+            &library_with_vehicle,
+            &[
+                (
+                    "mod_info/test/info.json",
+                    br#"{"tags":["library"],"dependencies":["SharedLib"]}"#,
+                ),
+                ("vehicles/car/main.dae", b""),
+                ("vehicles/common/shared.jbeam", b""),
+            ],
+        )
+        .expect("library with vehicle zip");
+        let vehicle_item = inspect_mod(&library_with_vehicle).expect("inspect vehicle");
+        assert_eq!(vehicle_item.what_changes, ["Veículo"]);
+
+        let shared_library = root.join("shared-library.zip");
+        create_zip(
+            &shared_library,
+            &[
+                ("mod_info/test/info.json", br#"{"tags":["library"]}"#),
+                ("vehicles/common/shared.jbeam", b""),
+            ],
+        )
+        .expect("shared library zip");
+        let library_item = inspect_mod(&shared_library).expect("inspect shared library");
+        assert_eq!(library_item.what_changes, ["Biblioteca"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn duplicate_detection_uses_filename_size_hash_and_byte_confirmation() {
+        let root = temp_dir();
+        let first = root.join("copy.zip");
+        let second = root.join("other-folder").join("copy.zip");
+        let same_size_different_bytes = root.join("third-folder").join("copy.zip");
+        std::fs::create_dir_all(second.parent().expect("parent")).expect("directory");
+        std::fs::create_dir_all(same_size_different_bytes.parent().expect("parent"))
+            .expect("directory");
+        std::fs::write(&first, b"same archive").expect("first");
+        std::fs::write(&second, b"same archive").expect("second");
+        std::fs::write(&same_size_different_bytes, b"diff archive").expect("different");
+        let mut items = vec![
+            item(
+                "copy.zip",
+                first.to_str().expect("path"),
+                SourceState::Active,
+            ),
+            item(
+                "copy.zip",
+                second.to_str().expect("path"),
+                SourceState::Disabled,
+            ),
+            item(
+                "copy.zip",
+                same_size_different_bytes.to_str().expect("path"),
+                SourceState::Active,
+            ),
+        ];
+        for item in &mut items {
+            item.size_bytes = std::fs::metadata(&item.path).expect("metadata").len();
+        }
+        assert_eq!(duplicate_groups(&items), vec![vec![first, second]]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn duplicate_entries_each_get_their_own_computed_labels() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        create_zip(
+            &source,
+            &[
+                ("mod_info/test/info.json", br#"{"tags":["UI","graphics"]}"#),
+                ("ui/modules/example.js", b""),
+                ("art/example/materials.json", b""),
+            ],
+        )
+        .expect("source zip");
+        let first = root.join("first").join("duplicate.zip");
+        let second = root.join("second").join("duplicate.zip");
+        std::fs::create_dir_all(first.parent().expect("first parent")).expect("first directory");
+        std::fs::create_dir_all(second.parent().expect("second parent")).expect("second directory");
+        std::fs::copy(&source, &first).expect("first duplicate");
+        std::fs::copy(&source, &second).expect("second duplicate");
+
+        let first_item = inspect_mod(&first).expect("inspect first duplicate");
+        let second_item = inspect_mod(&second).expect("inspect second duplicate");
+        assert_eq!(
+            duplicate_groups(&[first_item.clone(), second_item.clone()]),
+            vec![vec![first, second]]
+        );
+        assert_eq!(first_item.what_changes, ["UI", "Gráfico"]);
+        assert_eq!(second_item.what_changes, ["UI", "Gráfico"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -1789,7 +2231,7 @@ mod tests {
             &[
                 (
                     "vehicles/roadster/info.json",
-                    br#"{"title":"Roadster","author":"Builder","description":"[i]A car[/i]","version":"ignored"}"#,
+                    br#"{"title":"Roadster","author":"Builder","description":"[i]A car[/i]","version":"ignored","dependencies":["sharedlib"]}"#,
                 ),
                 ("vehicles/roadster/main.dae", b""),
             ],
@@ -1802,6 +2244,7 @@ mod tests {
         assert_eq!(info.author.as_deref(), Some("Builder"));
         assert_eq!(info.description, "A car");
         assert_eq!(info.version, None);
+        assert_eq!(info.dependencies, ["sharedlib"]);
         assert_eq!(info.category, "Outros");
         std::fs::remove_dir_all(root).expect("cleanup");
     }
@@ -2037,6 +2480,34 @@ mod tests {
         assert!(source_one.exists());
         assert!(source_two.exists());
         assert!(!destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn executes_confirmed_batch_moves_to_disabled_storage_without_overwrite() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        let disabled = root.join("mods-desativados");
+        std::fs::create_dir_all(&active).expect("active folder");
+        let first = active.join("one.zip");
+        let second = active.join("two.zip");
+        create_zip(&first, &[("vehicles/car/one.dae", b"one")]).expect("first zip");
+        create_zip(&second, &[("vehicles/car/two.dae", b"two")]).expect("second zip");
+        let first_destination = destination_path(&disabled, None, "one.zip").expect("destination");
+        let second_destination = destination_path(&disabled, None, "two.zip").expect("destination");
+        execute_moves(
+            &[
+                (first.clone(), first_destination.clone()),
+                (second.clone(), second_destination.clone()),
+            ],
+            false,
+            || Ok(false),
+        )
+        .expect("batch move");
+        assert!(!first.exists());
+        assert!(!second.exists());
+        assert!(first_destination.exists());
+        assert!(second_destination.exists());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
