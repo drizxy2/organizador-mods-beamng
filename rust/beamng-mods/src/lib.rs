@@ -97,6 +97,8 @@ pub struct ModItem {
     pub evidence: String,
 }
 
+pub type InspectionWithThumbnail = Result<(ModItem, Option<Vec<u8>>), String>;
+
 #[derive(Debug)]
 pub struct InfoJsonKeys {
     pub path: String,
@@ -141,6 +143,7 @@ struct ArchiveData {
     info_json_keys: Vec<InfoJsonKeys>,
     recognized: bool,
     zip_entries: usize,
+    thumbnail_bytes: Option<Vec<u8>>,
 }
 
 pub fn state_for(source: SourceState, recognized: bool) -> ModState {
@@ -252,8 +255,29 @@ pub fn inspect_mod_with_metrics(
     (result, bytes_read.load(Ordering::Relaxed))
 }
 
+pub fn inspect_mod_with_thumbnail(
+    path: &Path,
+    source_state: SourceState,
+) -> InspectionWithThumbnail {
+    inspect_mod_for_source_with_thumbnail(path, source_state, None, true)
+}
+
+pub fn inspect_mod_with_thumbnail_and_metrics(
+    path: &Path,
+    source_state: SourceState,
+) -> (InspectionWithThumbnail, u64) {
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let result = inspect_mod_for_source_with_thumbnail(
+        path,
+        source_state,
+        Some(Arc::clone(&bytes_read)),
+        true,
+    );
+    (result, bytes_read.load(Ordering::Relaxed))
+}
+
 pub fn inspect_info_json_keys(path: &Path) -> Result<ArchiveInfoJsonKeys, String> {
-    let data = read_archive(path, None)?;
+    let data = read_archive(path, None, false)?;
     Ok(ArchiveInfoJsonKeys {
         has_mod_info: data.has_mod_info,
         has_vehicle_info: data.has_vehicle_info,
@@ -269,7 +293,17 @@ fn inspect_mod_for_source(
     source_state: SourceState,
     bytes_read: Option<Arc<AtomicU64>>,
 ) -> Result<ModItem, String> {
-    let data = read_archive(path, bytes_read)?;
+    inspect_mod_for_source_with_thumbnail(path, source_state, bytes_read, false)
+        .map(|(item, _)| item)
+}
+
+fn inspect_mod_for_source_with_thumbnail(
+    path: &Path,
+    source_state: SourceState,
+    bytes_read: Option<Arc<AtomicU64>>,
+    include_thumbnail: bool,
+) -> InspectionWithThumbnail {
+    let data = read_archive(path, bytes_read, include_thumbnail)?;
     let base_name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -284,7 +318,7 @@ fn inspect_mod_for_source(
         .or_else(|| first_value(&data.vehicle_metadata.description))
         .unwrap_or_default();
     let file_metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    Ok(ModItem {
+    let item = ModItem {
         path: path.to_path_buf(),
         subfolder: None,
         name: path
@@ -309,7 +343,8 @@ fn inspect_mod_for_source(
         source_state,
         recognized: data.recognized,
         evidence,
-    })
+    };
+    Ok((item, data.thumbnail_bytes))
 }
 
 fn first_value(values: &[String]) -> Option<String> {
@@ -342,7 +377,7 @@ fn inspect_archive_inner(
     path: &Path,
     bytes_read: Option<Arc<AtomicU64>>,
 ) -> Result<(bool, String, String), String> {
-    let data = read_archive(path, bytes_read)?;
+    let data = read_archive(path, bytes_read, false)?;
     if !data.recognized {
         return Ok((
             false,
@@ -381,7 +416,11 @@ impl<R: Seek> Seek for CountingReader<R> {
     }
 }
 
-fn read_archive(path: &Path, bytes_read: Option<Arc<AtomicU64>>) -> Result<ArchiveData, String> {
+fn read_archive(
+    path: &Path,
+    bytes_read: Option<Arc<AtomicU64>>,
+    include_thumbnail: bool,
+) -> Result<ArchiveData, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let mut archive = ZipArchive::new(CountingReader {
         inner: file,
@@ -398,12 +437,21 @@ fn read_archive(path: &Path, bytes_read: Option<Arc<AtomicU64>>) -> Result<Archi
     let mut has_vehicle_info = false;
     let mut has_vehicle_path = false;
     let mut vehicle_folders = HashSet::new();
+    let mut preferred_thumbnail = None;
+    let mut fallback_thumbnail = None;
     for name in archive.file_names() {
         let entry_path = name.replace('\\', "/");
         if entry_path.trim().is_empty() {
             continue;
         }
         let normalized = entry_path.to_lowercase();
+        if is_thumbnail_image(&normalized) {
+            if is_preferred_thumbnail(&normalized) {
+                preferred_thumbnail = Some(name.to_owned());
+            } else if fallback_thumbnail.is_none() {
+                fallback_thumbnail = Some(name.to_owned());
+            }
+        }
         if is_info_json(&normalized)
             || [
                 "vehicles/",
@@ -540,6 +588,13 @@ fn read_archive(path: &Path, bytes_read: Option<Arc<AtomicU64>>) -> Result<Archi
             }
         }
     }
+    let thumbnail_bytes = if include_thumbnail && recognized {
+        preferred_thumbnail
+            .or(fallback_thumbnail)
+            .and_then(|name| read_thumbnail_bytes(&mut archive, &name))
+    } else {
+        None
+    };
     Ok(ArchiveData {
         paths,
         metadata,
@@ -550,7 +605,35 @@ fn read_archive(path: &Path, bytes_read: Option<Arc<AtomicU64>>) -> Result<Archi
         info_json_keys,
         recognized,
         zip_entries: archive.len(),
+        thumbnail_bytes,
     })
+}
+
+fn is_thumbnail_image(path: &str) -> bool {
+    [".png", ".jpg", ".jpeg"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
+fn is_preferred_thumbnail(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    parts.len() == 3
+        && parts[0] == "mod_info"
+        && parts[2].starts_with("icon")
+        && is_thumbnail_image(path)
+}
+
+fn read_thumbnail_bytes<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let entry = archive.by_name(name).ok()?;
+    if entry.is_dir() || entry.size() == 0 || entry.size() > 4_194_304 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.take(4_194_305).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 4_194_304).then_some(bytes)
 }
 
 fn read_info_json<R: Read + Seek>(
@@ -1422,11 +1505,13 @@ mod tests {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "beamng-mods-test-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".test-work")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(&path).expect("temporary directory");
         path
     }
@@ -1470,6 +1555,26 @@ mod tests {
         let invalid = root.join("invalid.zip");
         std::fs::write(&invalid, b"not zip").expect("write");
         assert!(inspect_archive(&invalid).is_err());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn archive_inspection_returns_preferred_thumbnail_without_reopening_zip() {
+        let root = temp_dir();
+        let archive = root.join("thumbnail.zip");
+        create_zip(
+            &archive,
+            &[
+                ("vehicles/car/main.dae", b""),
+                ("assets/fallback.png", b"fallback"),
+                ("mod_info/car/icon.png", b"preferred"),
+            ],
+        )
+        .expect("zip");
+
+        let (_, thumbnail) =
+            inspect_mod_with_thumbnail(&archive, SourceState::Active).expect("inspect");
+        assert_eq!(thumbnail.as_deref(), Some(&b"preferred"[..]));
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

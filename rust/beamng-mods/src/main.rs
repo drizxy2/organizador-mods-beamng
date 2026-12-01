@@ -1,27 +1,33 @@
 use beamng_mods::{
     candidate_mods_paths, destination_path, execute_moves, find_conflicts, inspect_info_json_keys,
-    inspect_mod_with_metrics, inspect_mod_with_source, validate_disabled_path, ModItem, ModState,
-    SourceState, CATEGORIES, MANAGED_FOLDERS,
+    inspect_mod_with_metrics, inspect_mod_with_source, inspect_mod_with_thumbnail,
+    inspect_mod_with_thumbnail_and_metrics, validate_disabled_path, ModItem, ModState, SourceState,
+    CATEGORIES, MANAGED_FOLDERS,
 };
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
+use rayon::prelude::*;
+use rayon::ThreadPoolBuilder;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::hash::{Hash, Hasher};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use zip::ZipArchive;
 
 const STATE_ACTIVE: Color32 = Color32::from_rgb(30, 123, 52);
 const STATE_DISABLED: Color32 = Color32::from_rgb(107, 114, 128);
 const STATE_REVIEW: Color32 = Color32::from_rgb(180, 83, 9);
 const STATE_IGNORED: Color32 = Color32::from_rgb(185, 28, 28);
 const CONFLICT_BACKGROUND: Color32 = Color32::from_rgb(255, 244, 224);
+const MAX_THUMBNAIL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SCAN_EVENTS_PER_FRAME: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -57,6 +63,12 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([1000.0, 640.0]),
         ..Default::default()
     };
+    if args.timing {
+        eprintln!(
+            "[timing] run_native_call_us={}",
+            timing_started.elapsed().as_micros()
+        );
+    }
     eframe::run_native(
         "Gerenciador de mods do BeamNG.drive",
         options,
@@ -192,20 +204,73 @@ struct PlannedMove {
 }
 
 enum ScanEvent {
-    Items(Vec<ModItem>),
+    Candidates(Vec<PathBuf>),
+    Items(Vec<ScannedItem>),
+    Thumbnail(PathBuf, Option<egui::ColorImage>),
     Done(ScanMetrics),
     Error(String),
+}
+
+struct ScannedItem {
+    item: ModItem,
+}
+
+struct ThumbnailJob {
+    path: PathBuf,
+    metadata: Option<std::fs::Metadata>,
+    cached: bool,
+    bytes: Option<Vec<u8>>,
+    reserved_bytes: usize,
+}
+
+struct ThumbnailBudget {
+    pending_bytes: Mutex<usize>,
+    available: std::sync::Condvar,
+}
+
+impl ThumbnailBudget {
+    fn new() -> Self {
+        Self {
+            pending_bytes: Mutex::new(0),
+            available: std::sync::Condvar::new(),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        if bytes > MAX_PENDING_THUMBNAIL_BYTES {
+            return false;
+        }
+        let mut pending = self.pending_bytes.lock().expect("limite de miniaturas");
+        while pending.saturating_add(bytes) > MAX_PENDING_THUMBNAIL_BYTES {
+            pending = self.available.wait(pending).expect("limite de miniaturas");
+        }
+        *pending += bytes;
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut pending = self.pending_bytes.lock().expect("limite de miniaturas");
+        *pending = pending.saturating_sub(bytes);
+        self.available.notify_all();
+    }
 }
 
 struct ScanMetrics {
     zip_count: usize,
     worker_count: usize,
+    directory_scan_us: u128,
+    catalog_scan_ms: u128,
     duration_ms: u128,
+    zip_read_ms: u128,
+    thumbnail_decode_work_us: u128,
+    thumbnail_phase_ms: u128,
+    thumbnail_cache_hits: usize,
+    thumbnail_cache_misses: usize,
     bytes_read: u64,
     missing_title: usize,
     missing_author: usize,
     missing_version: usize,
-    slowest_zips: Vec<(u128, String)>,
+    zip_durations: Vec<(u128, String)>,
 }
 
 #[derive(Clone)]
@@ -221,10 +286,12 @@ struct ManagerApp {
     active_directory: Option<PathBuf>,
     disabled_directory: Option<PathBuf>,
     candidates: Vec<PathBuf>,
+    candidate_scan_pending: bool,
     selected_candidate: usize,
     items: Vec<ModItem>,
     selected: HashSet<PathBuf>,
     scan_receiver: Option<Receiver<ScanEvent>>,
+    scan_sender: Option<mpsc::SyncSender<ScanEvent>>,
     scan_total: usize,
     scan_complete: bool,
     scan_error: Option<String>,
@@ -245,8 +312,10 @@ struct ManagerApp {
     duplicate_names_cache: HashSet<String>,
     duplicate_cache_dirty: bool,
     thumbnail_cache: HashMap<PathBuf, TextureHandle>,
+    thumbnail_images: HashMap<PathBuf, egui::ColorImage>,
+    thumbnail_memory_bytes: usize,
+    thumbnail_loading: HashSet<PathBuf>,
     thumbnail_missing: HashSet<PathBuf>,
-    thumbnails_ready: bool,
     preview: Option<PreviewState>,
     toast: Option<String>,
     details_open: bool,
@@ -259,25 +328,21 @@ struct ManagerApp {
 impl ManagerApp {
     fn new(context: &eframe::CreationContext<'_>, args: Args, timing_started: Instant) -> Self {
         context.egui_ctx.set_visuals(egui::Visuals::light());
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let candidates = candidate_mods_paths(local_app_data.as_deref());
-        let active_directory = if let Some(path) = &args.mods_path {
-            Some(path.clone())
-        } else if candidates.len() == 1 {
-            candidates.first().cloned()
-        } else {
-            None
-        };
+        let active_directory = args.mods_path.clone();
+        let candidate_scan_pending = active_directory.is_none();
+        let (candidate_sender, candidate_receiver) = mpsc::sync_channel(1);
         let mut app = Self {
             args,
             scan_context: context.egui_ctx.clone(),
             active_directory,
             disabled_directory: None,
-            candidates,
+            candidates: Vec::new(),
+            candidate_scan_pending,
             selected_candidate: 0,
             items: Vec::new(),
             selected: HashSet::new(),
-            scan_receiver: None,
+            scan_receiver: candidate_scan_pending.then_some(candidate_receiver),
+            scan_sender: candidate_scan_pending.then_some(candidate_sender.clone()),
             scan_total: 0,
             scan_complete: false,
             scan_error: None,
@@ -298,8 +363,10 @@ impl ManagerApp {
             duplicate_names_cache: HashSet::new(),
             duplicate_cache_dirty: true,
             thumbnail_cache: HashMap::new(),
+            thumbnail_images: HashMap::new(),
+            thumbnail_memory_bytes: 0,
+            thumbnail_loading: HashSet::new(),
             thumbnail_missing: HashSet::new(),
-            thumbnails_ready: false,
             preview: None,
             toast: None,
             details_open: true,
@@ -310,6 +377,14 @@ impl ManagerApp {
         };
         if app.active_directory.is_some() {
             app.begin_scan();
+        } else {
+            let repaint_context = app.scan_context.clone();
+            thread::spawn(move || {
+                let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+                let candidates = candidate_mods_paths(local_app_data.as_deref());
+                let _ = candidate_sender.send(ScanEvent::Candidates(candidates));
+                repaint_context.request_repaint();
+            });
         }
         app
     }
@@ -318,6 +393,7 @@ impl ManagerApp {
         let Some(active) = self.active_directory.clone() else {
             return;
         };
+        self.candidate_scan_pending = false;
         if !active.is_dir() {
             self.scan_error = Some(format!(
                 "A pasta informada nao existe ou nao esta acessivel: {}",
@@ -345,20 +421,28 @@ impl ManagerApp {
         }
         self.items.clear();
         self.selected.clear();
+        self.thumbnail_images.clear();
+        self.thumbnail_memory_bytes = 0;
+        self.thumbnail_loading.clear();
+        self.thumbnail_cache.clear();
+        self.thumbnail_missing.clear();
         self.visible_cache_dirty = true;
         self.duplicate_cache_dirty = true;
-        self.thumbnails_ready = false;
         self.scan_total = 0;
         self.scan_complete = false;
         self.scan_error = None;
         let disabled = self.disabled_directory.clone().unwrap_or_default();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(64);
+        self.scan_sender = Some(sender.clone());
         self.scan_receiver = Some(receiver);
         let timing_enabled = self.args.timing;
+        let thumbnail_cache_directory = thumbnail_cache_directory();
         let repaint_context = self.scan_context.clone();
         thread::spawn(move || {
             let scan_started = Instant::now();
+            let directory_scan_started = Instant::now();
             let (candidates, scan_errors) = collect_zip_candidates(&active, &disabled);
+            let directory_scan_us = directory_scan_started.elapsed().as_micros();
             for error in scan_errors {
                 if sender.send(ScanEvent::Error(error)).is_err() {
                     return;
@@ -371,21 +455,99 @@ impl ManagerApp {
             let worker_count = thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
-                .min(zip_count.max(1));
-            let worker_results = thread::scope(|scope| {
-                let mut workers = Vec::with_capacity(worker_count);
+                .min(zip_count.max(1))
+                .min(4);
+            let worker_results = Mutex::new(Vec::with_capacity(worker_count));
+            let pool = Arc::new(
+                ThreadPoolBuilder::new()
+                    .num_threads(worker_count)
+                    .build()
+                    .expect("pool de leitura dos mods"),
+            );
+            let thumbnail_pool = Arc::new(
+                ThreadPoolBuilder::new()
+                    .num_threads(worker_count.min(2))
+                    .build()
+                    .expect("pool de miniaturas"),
+            );
+            let (thumbnail_job_sender, thumbnail_job_receiver) =
+                mpsc::sync_channel::<ThumbnailJob>(128);
+            let thumbnail_budget = Arc::new(ThumbnailBudget::new());
+            let thumbnail_decode_work_us = Arc::new(AtomicUsize::new(0));
+            let decode_work_counter = Arc::clone(&thumbnail_decode_work_us);
+            let thumbnail_events = sender.clone();
+            let thumbnail_repaint = repaint_context.clone();
+            let decode_cache_directory = thumbnail_cache_directory.clone();
+            let decode_thumbnail_budget = Arc::clone(&thumbnail_budget);
+            let thumbnail_thread = thread::spawn(move || {
+                let phase_started = Instant::now();
+                let thumbnail_job_receiver = Mutex::new(thumbnail_job_receiver);
+                thumbnail_pool.install(|| {
+                    std::iter::from_fn(|| {
+                        thumbnail_job_receiver
+                            .lock()
+                            .expect("fila de miniaturas")
+                            .recv()
+                            .ok()
+                    })
+                    .par_bridge()
+                    .for_each(|job| {
+                        let image = if job.cached {
+                            job.metadata.as_ref().and_then(|metadata| {
+                                load_cached_thumbnail(
+                                    &job.path,
+                                    metadata,
+                                    decode_cache_directory.as_deref(),
+                                )
+                            })
+                        } else if let Some(bytes) = job.bytes {
+                            let decode_started = Instant::now();
+                            let image = thumbnail_color_image(&bytes);
+                            decode_work_counter.fetch_add(
+                                decode_started.elapsed().as_micros() as usize,
+                                Ordering::Relaxed,
+                            );
+                            if let (Some(image), Some(metadata), Some(cache_directory)) = (
+                                &image,
+                                job.metadata.as_ref(),
+                                decode_cache_directory.as_deref(),
+                            ) {
+                                save_cached_thumbnail(&job.path, metadata, image, cache_directory);
+                            }
+                            image
+                        } else {
+                            None
+                        };
+                        let _ = thumbnail_events.send(ScanEvent::Thumbnail(job.path, image));
+                        decode_thumbnail_budget.release(job.reserved_bytes);
+                        thumbnail_repaint.request_repaint();
+                    });
+                });
+                (
+                    decode_work_counter.load(Ordering::Relaxed) as u128,
+                    phase_started.elapsed().as_millis(),
+                )
+            });
+            pool.scope(|scope| {
                 for _ in 0..worker_count {
                     let sender = sender.clone();
                     let candidates = Arc::clone(&candidates);
                     let next_candidate = &next_candidate;
                     let first_batch_sent = &first_batch_sent;
                     let repaint_context = repaint_context.clone();
-                    workers.push(scope.spawn(move || {
+                    let thumbnail_cache_directory = thumbnail_cache_directory.clone();
+                    let thumbnail_budget = Arc::clone(&thumbnail_budget);
+                    let thumbnail_job_sender = thumbnail_job_sender.clone();
+                    let worker_results = &worker_results;
+                    scope.spawn(move |_| {
                         let mut bytes_read = 0;
+                        let mut zip_work_ms = 0;
+                        let mut thumbnail_cache_hits = 0;
+                        let mut thumbnail_cache_misses = 0;
                         let mut missing_title = 0;
                         let mut missing_author = 0;
                         let mut missing_version = 0;
-                        let mut slowest_zips = Vec::new();
+                        let mut zip_durations = Vec::new();
                         let mut batch = Vec::with_capacity(50);
                         let mut last_sent = Instant::now();
                         loop {
@@ -399,11 +561,43 @@ impl ManagerApp {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default();
                             let zip_started = Instant::now();
-                            let (inspection, zip_bytes_read) = if timing_enabled {
-                                inspect_mod_with_metrics(&candidate.path, candidate.source_state)
+                            let metadata = std::fs::metadata(&candidate.path).ok();
+                            let cache_hit = metadata.as_ref().is_some_and(|metadata| {
+                                cached_thumbnail_is_valid(
+                                    &candidate.path,
+                                    metadata,
+                                    thumbnail_cache_directory.as_deref(),
+                                )
+                            });
+                            if cache_hit {
+                                thumbnail_cache_hits += 1;
+                            } else {
+                                thumbnail_cache_misses += 1;
+                            }
+                            let (inspection, zip_bytes_read) = if cache_hit {
+                                let (inspection, bytes) = if timing_enabled {
+                                    inspect_mod_with_metrics(
+                                        &candidate.path,
+                                        candidate.source_state,
+                                    )
+                                } else {
+                                    (
+                                        inspect_mod_with_source(
+                                            &candidate.path,
+                                            candidate.source_state,
+                                        ),
+                                        0,
+                                    )
+                                };
+                                (inspection.map(|item| (item, None)), bytes)
+                            } else if timing_enabled {
+                                inspect_mod_with_thumbnail_and_metrics(
+                                    &candidate.path,
+                                    candidate.source_state,
+                                )
                             } else {
                                 (
-                                    inspect_mod_with_source(
+                                    inspect_mod_with_thumbnail(
                                         &candidate.path,
                                         candidate.source_state,
                                     ),
@@ -411,50 +605,56 @@ impl ManagerApp {
                                 )
                             };
                             bytes_read += zip_bytes_read;
+                            let zip_elapsed = zip_started.elapsed();
+                            zip_work_ms += zip_elapsed.as_millis();
                             if timing_enabled {
-                                slowest_zips
-                                    .push((zip_started.elapsed().as_millis(), filename.clone()));
+                                zip_durations.push((zip_elapsed.as_micros(), filename.clone()));
                             }
-                            let item = match inspection {
-                                Ok(mut item) => {
+                            let (item, extracted_thumbnail) = match inspection {
+                                Ok((mut item, thumbnail)) => {
                                     item.subfolder.clone_from(&candidate.subfolder);
-                                    item
+                                    (item, thumbnail)
                                 }
-                                Err(error) => ModItem {
-                                    path: candidate.path.clone(),
-                                    subfolder: candidate.subfolder.clone(),
-                                    name: filename.clone(),
-                                    title: candidate
-                                        .path
-                                        .file_stem()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                    has_title_metadata: false,
-                                    author: None,
-                                    version: None,
-                                    tag_line: None,
-                                    description: String::new(),
-                                    tags: Vec::new(),
-                                    resource_version: None,
-                                    last_update: None,
-                                    size_bytes: std::fs::metadata(&candidate.path)
-                                        .map(|metadata| metadata.len())
-                                        .unwrap_or_default(),
-                                    modified: None,
-                                    zip_entries: 0,
-                                    category: "-".to_owned(),
-                                    state: ModState::Ignored,
-                                    source_state: candidate.source_state,
-                                    recognized: false,
-                                    evidence: format!(
-                                        "ZIP invalido ou bloqueado; nao sera movido. {error}"
-                                    ),
-                                },
+                                Err(error) => (
+                                    ModItem {
+                                        path: candidate.path.clone(),
+                                        subfolder: candidate.subfolder.clone(),
+                                        name: filename.clone(),
+                                        title: candidate
+                                            .path
+                                            .file_stem()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        has_title_metadata: false,
+                                        author: None,
+                                        version: None,
+                                        tag_line: None,
+                                        description: String::new(),
+                                        tags: Vec::new(),
+                                        resource_version: None,
+                                        last_update: None,
+                                        size_bytes: metadata
+                                            .as_ref()
+                                            .map(|metadata| metadata.len())
+                                            .unwrap_or_default(),
+                                        modified: None,
+                                        zip_entries: 0,
+                                        category: "-".to_owned(),
+                                        state: ModState::Ignored,
+                                        source_state: candidate.source_state,
+                                        recognized: false,
+                                        evidence: format!(
+                                            "ZIP invalido ou bloqueado; nao sera movido. {error}"
+                                        ),
+                                    },
+                                    None,
+                                ),
                             };
                             missing_title += usize::from(!item.has_title_metadata);
                             missing_author += usize::from(item.author.is_none());
                             missing_version += usize::from(item.version.is_none());
-                            batch.push(item);
+                            let needs_thumbnail = item.recognized;
+                            batch.push(ScannedItem { item });
                             let first_batch = first_batch_sent
                                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                                 .is_ok();
@@ -466,67 +666,91 @@ impl ManagerApp {
                                     .send(ScanEvent::Items(std::mem::take(&mut batch)))
                                     .is_err()
                                 {
-                                    return (
-                                        bytes_read,
-                                        missing_title,
-                                        missing_author,
-                                        missing_version,
-                                        slowest_zips,
-                                    );
+                                    break;
                                 }
                                 repaint_context.request_repaint();
                                 batch = Vec::with_capacity(50);
                                 last_sent = Instant::now();
                             }
+                            if needs_thumbnail {
+                                let (thumbnail_bytes, reserved_bytes) = if cache_hit {
+                                    (None, 0)
+                                } else {
+                                    match extracted_thumbnail {
+                                        Some(bytes) if thumbnail_budget.reserve(bytes.len()) => {
+                                            let reserved_bytes = bytes.len();
+                                            (Some(bytes), reserved_bytes)
+                                        }
+                                        _ => (None, 0),
+                                    }
+                                };
+                                let _ = thumbnail_job_sender.send(ThumbnailJob {
+                                    path: candidate.path.clone(),
+                                    metadata,
+                                    cached: cache_hit,
+                                    bytes: thumbnail_bytes,
+                                    reserved_bytes,
+                                });
+                            }
                         }
                         if !batch.is_empty() && sender.send(ScanEvent::Items(batch)).is_ok() {
                             repaint_context.request_repaint();
                         }
-                        (
+                        let result = (
                             bytes_read,
+                            zip_work_ms,
+                            thumbnail_cache_hits,
+                            thumbnail_cache_misses,
                             missing_title,
                             missing_author,
                             missing_version,
-                            slowest_zips,
-                        )
-                    }));
+                            zip_durations,
+                        );
+                        worker_results
+                            .lock()
+                            .expect("resultados de leitura")
+                            .push(result);
+                    });
                 }
-                workers
-                    .into_iter()
-                    .filter_map(|worker| worker.join().ok())
-                    .collect::<Vec<_>>()
             });
-            let mut bytes_read = 0;
-            let mut missing_title = 0;
-            let mut missing_author = 0;
-            let mut missing_version = 0;
-            let mut slowest_zips = Vec::new();
-            for (
-                worker_bytes_read,
-                worker_missing_title,
-                worker_missing_author,
-                worker_missing_version,
-                mut worker_slowest,
-            ) in worker_results
-            {
-                bytes_read += worker_bytes_read;
-                missing_title += worker_missing_title;
-                missing_author += worker_missing_author;
-                missing_version += worker_missing_version;
-                slowest_zips.append(&mut worker_slowest);
-            }
-            slowest_zips.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-            slowest_zips.truncate(5);
-            let metrics = ScanMetrics {
+            let catalog_scan_ms = scan_started.elapsed().as_millis();
+            drop(thumbnail_job_sender);
+            let (thumbnail_decode_work_us_value, thumbnail_phase_ms) =
+                thumbnail_thread.join().unwrap_or_default();
+            let worker_results = worker_results.into_inner().expect("resultados de leitura");
+            let mut metrics = ScanMetrics {
                 zip_count,
                 worker_count,
-                duration_ms: scan_started.elapsed().as_millis(),
-                bytes_read,
-                missing_title,
-                missing_author,
-                missing_version,
-                slowest_zips,
+                directory_scan_us,
+                catalog_scan_ms,
+                duration_ms: 0,
+                zip_read_ms: 0,
+                thumbnail_decode_work_us: 0,
+                thumbnail_phase_ms: 0,
+                thumbnail_cache_hits: 0,
+                thumbnail_cache_misses: 0,
+                bytes_read: 0,
+                missing_title: 0,
+                missing_author: 0,
+                missing_version: 0,
+                zip_durations: Vec::new(),
             };
+            for result in worker_results {
+                metrics.bytes_read += result.0;
+                metrics.zip_read_ms += result.1;
+                metrics.thumbnail_cache_hits += result.2;
+                metrics.thumbnail_cache_misses += result.3;
+                metrics.missing_title += result.4;
+                metrics.missing_author += result.5;
+                metrics.missing_version += result.6;
+                metrics.zip_durations.extend(result.7);
+            }
+            metrics
+                .zip_durations
+                .sort_by_key(|entry| std::cmp::Reverse(entry.0));
+            metrics.thumbnail_decode_work_us = thumbnail_decode_work_us_value;
+            metrics.thumbnail_phase_ms = thumbnail_phase_ms;
+            metrics.duration_ms = scan_started.elapsed().as_millis();
             let _ = sender.send(ScanEvent::Done(metrics));
             repaint_context.request_repaint();
         });
@@ -536,13 +760,60 @@ impl ManagerApp {
         let Some(receiver) = &self.scan_receiver else {
             return;
         };
-        let mut finished = false;
-        while let Ok(event) = receiver.try_recv() {
+        let mut start_scan = false;
+        let mut processed_events = 0;
+        loop {
+            if processed_events == MAX_SCAN_EVENTS_PER_FRAME {
+                context.request_repaint();
+                break;
+            }
+            let event = match receiver.try_recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            };
+            processed_events += 1;
             match event {
+                ScanEvent::Candidates(candidates) => {
+                    self.candidates = candidates;
+                    self.candidate_scan_pending = false;
+                    self.scan_complete = true;
+                    if self.candidates.len() == 1 {
+                        self.active_directory = self.candidates.first().cloned();
+                        start_scan = true;
+                    }
+                }
                 ScanEvent::Items(items) => {
-                    self.items.extend(items);
+                    for scanned in items {
+                        self.items.push(scanned.item);
+                    }
                     self.visible_cache_dirty = true;
                     self.duplicate_cache_dirty = true;
+                }
+                ScanEvent::Thumbnail(path, thumbnail) => {
+                    self.thumbnail_loading.remove(&path);
+                    if let Some(thumbnail) = thumbnail {
+                        let image_bytes = thumbnail.pixels.len() * 4;
+                        while self.thumbnail_memory_bytes + image_bytes > MAX_THUMBNAIL_MEMORY_BYTES
+                        {
+                            let Some(oldest_path) = self.thumbnail_images.keys().next().cloned()
+                            else {
+                                break;
+                            };
+                            if let Some(oldest) = self.thumbnail_images.remove(&oldest_path) {
+                                self.thumbnail_memory_bytes -= oldest.pixels.len() * 4;
+                            }
+                        }
+                        if image_bytes <= MAX_THUMBNAIL_MEMORY_BYTES {
+                            self.thumbnail_memory_bytes += image_bytes;
+                            self.thumbnail_images.insert(path.clone(), thumbnail);
+                            self.thumbnail_missing.remove(&path);
+                        } else {
+                            self.thumbnail_missing.insert(path);
+                        }
+                    } else {
+                        self.thumbnail_missing.insert(path);
+                    }
+                    context.request_repaint();
                 }
                 ScanEvent::Done(metrics) => {
                     self.scan_total = metrics.zip_count;
@@ -561,23 +832,24 @@ impl ManagerApp {
                     });
                     if self.args.timing {
                         eprintln!(
-                            "[timing] full_scan_ms={} zip_count={} workers={} bytes_read={} missing_title={} missing_author={} missing_version={}",
+                            "[timing] directory_scan_us={} catalog_scan_ms={} thumbnail_phase_ms={} full_scan_ms={} zip_work_ms={} zip_count={} workers={} bytes_read={} thumbnail_decode_work_us={} thumbnail_cache_hits={} thumbnail_cache_misses={} missing_title={} missing_author={} missing_version={}",
+                            metrics.directory_scan_us,
+                            metrics.catalog_scan_ms,
+                            metrics.thumbnail_phase_ms,
                             metrics.duration_ms,
+                            metrics.zip_read_ms,
                             metrics.zip_count,
                             metrics.worker_count,
                             metrics.bytes_read,
+                            metrics.thumbnail_decode_work_us,
+                            metrics.thumbnail_cache_hits,
+                            metrics.thumbnail_cache_misses,
                             metrics.missing_title,
                             metrics.missing_author,
                             metrics.missing_version
                         );
-                        for (index, (duration_ms, name)) in metrics.slowest_zips.iter().enumerate()
-                        {
-                            eprintln!(
-                                "[timing] slowest_zip_{}_ms={} name={}",
-                                index + 1,
-                                duration_ms,
-                                name
-                            );
+                        for (duration_us, name) in metrics.zip_durations {
+                            eprintln!("[timing] zip_read_us={} name={}", duration_us, name);
                         }
                         let mut counts: HashMap<(String, String), usize> = HashMap::new();
                         for item in &self.items {
@@ -596,13 +868,13 @@ impl ManagerApp {
                             );
                         }
                     }
-                    finished = true;
                 }
                 ScanEvent::Error(error) => self.scan_error = Some(error),
             }
         }
-        if finished {
-            self.scan_receiver = None;
+        if start_scan {
+            self.begin_scan();
+            return;
         }
         if !self.scan_complete {
             context.request_repaint_after(std::time::Duration::from_millis(100));
@@ -830,20 +1102,53 @@ impl ManagerApp {
         {
             return;
         }
-        match thumbnail_rgba(&item.path) {
-            Some(image) => {
-                self.thumbnail_cache.insert(
-                    item.path.clone(),
-                    context.load_texture(
-                        item.path.to_string_lossy(),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ),
-                );
+        let Some(image) = self.thumbnail_images.remove(&item.path) else {
+            if self.scan_complete && self.thumbnail_loading.insert(item.path.clone()) {
+                if let Some(sender) = self.scan_sender.clone() {
+                    let path = item.path.clone();
+                    let name = item.name.clone();
+                    let cache_directory = thumbnail_cache_directory();
+                    let repaint_context = context.clone();
+                    let timing_enabled = self.args.timing;
+                    thread::spawn(move || {
+                        let started = Instant::now();
+                        let thumbnail = std::fs::metadata(&path).ok().and_then(|metadata| {
+                            load_cached_thumbnail(&path, &metadata, cache_directory.as_deref())
+                        });
+                        if timing_enabled {
+                            eprintln!(
+                                "[timing] thumbnail_cache_load_us={} name={}",
+                                started.elapsed().as_micros(),
+                                name
+                            );
+                        }
+                        if sender.send(ScanEvent::Thumbnail(path, thumbnail)).is_ok() {
+                            repaint_context.request_repaint();
+                        }
+                    });
+                } else {
+                    self.thumbnail_loading.remove(&item.path);
+                    self.thumbnail_missing.insert(item.path.clone());
+                }
             }
-            None => {
-                self.thumbnail_missing.insert(item.path.clone());
-            }
+            return;
+        };
+        self.thumbnail_memory_bytes -= image.pixels.len() * 4;
+        let upload_started = Instant::now();
+        self.thumbnail_cache.insert(
+            item.path.clone(),
+            context.load_texture(
+                item.path.to_string_lossy(),
+                image,
+                egui::TextureOptions::LINEAR,
+            ),
+        );
+        if self.args.timing {
+            eprintln!(
+                "[timing] thumbnail_upload_us={} name={}",
+                upload_started.elapsed().as_micros(),
+                item.name
+            );
         }
     }
 
@@ -1006,44 +1311,185 @@ fn beamng_is_running() -> Result<bool, String> {
     }))
 }
 
-fn thumbnail_rgba(path: &Path) -> Option<egui::ColorImage> {
-    let file = File::open(path).ok()?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
-    let mut preferred = None;
-    let mut fallback = None;
-    for name in archive.file_names() {
-        let lower = name.to_lowercase();
-        if ![".png", ".jpg", ".jpeg"]
-            .iter()
-            .any(|extension| lower.ends_with(extension))
-        {
-            continue;
-        }
-        let parts: Vec<_> = lower.split('/').collect();
-        let is_preferred = parts.len() == 3
-            && parts[0] == "mod_info"
-            && lower.rsplit('/').next().is_some_and(|name| {
-                name.starts_with("icon")
-                    && (name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg"))
-            });
-        if is_preferred {
-            preferred = Some(name.to_owned());
-            break;
-        }
-        if fallback.is_none() {
-            fallback = Some(name.to_owned());
-        }
+const THUMBNAIL_CACHE_MAGIC: &[u8; 8] = b"BMTN0001";
+const THUMBNAIL_CACHE_MAX_BYTES: u64 = 8 + 8 + 16 + 4 + 32_768 + 4 + 4 + 320 * 320 * 4;
+
+fn thumbnail_cache_directory() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("BeamNG-Mod-Manager").join("thumbnail-cache"))
+}
+
+fn thumbnail_cache_path(path: &Path, cache_directory: &Path) -> PathBuf {
+    let normalized = path.to_string_lossy().to_lowercase();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    normalized.hash(&mut hasher);
+    cache_directory.join(format!("{:016x}.rgba", hasher.finish()))
+}
+
+fn modified_nanos(metadata: &std::fs::Metadata) -> u128 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
+fn cached_thumbnail_is_valid(
+    source_path: &Path,
+    source_metadata: &std::fs::Metadata,
+    cache_directory: Option<&Path>,
+) -> bool {
+    let Some(cache_directory) = cache_directory else {
+        return false;
+    };
+    let cache_path = thumbnail_cache_path(source_path, cache_directory);
+    let Ok(cache_metadata) = std::fs::metadata(&cache_path) else {
+        return false;
+    };
+    if cache_metadata.len() > THUMBNAIL_CACHE_MAX_BYTES || cache_metadata.len() < 44 {
+        return false;
     }
-    let chosen = preferred.or(fallback)?;
-    let entry = archive.by_name(&chosen).ok()?;
-    if entry.is_dir() || entry.size() == 0 || entry.size() > 4_194_304 {
+    let Ok(mut file) = File::open(cache_path) else {
+        return false;
+    };
+    let mut fixed_header = [0; 36];
+    if file.read_exact(&mut fixed_header).is_err()
+        || &fixed_header[..8] != THUMBNAIL_CACHE_MAGIC
+        || u64::from_le_bytes(fixed_header[8..16].try_into().unwrap()) != source_metadata.len()
+        || u128::from_le_bytes(fixed_header[16..32].try_into().unwrap())
+            != modified_nanos(source_metadata)
+    {
+        return false;
+    }
+    let path_length = u32::from_le_bytes(fixed_header[32..36].try_into().unwrap()) as usize;
+    if path_length > 32_768 {
+        return false;
+    }
+    let mut cached_path = vec![0; path_length + 8];
+    if file.read_exact(&mut cached_path).is_err()
+        || cached_path.get(..path_length)
+            != Some(source_path.to_string_lossy().to_lowercase().as_bytes())
+    {
+        return false;
+    }
+    let width = u32::from_le_bytes(
+        cached_path[path_length..path_length + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let height = u32::from_le_bytes(
+        cached_path[path_length + 4..path_length + 8]
+            .try_into()
+            .unwrap(),
+    );
+    if width == 0 || height == 0 || width > 320 || height > 320 {
+        return false;
+    }
+    let Some(pixel_bytes) = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(expected_length) = 44u64
+        .checked_add(path_length as u64)
+        .and_then(|header| header.checked_add(pixel_bytes))
+    else {
+        return false;
+    };
+    cache_metadata.len() == expected_length
+}
+
+fn load_cached_thumbnail(
+    source_path: &Path,
+    source_metadata: &std::fs::Metadata,
+    cache_directory: Option<&Path>,
+) -> Option<egui::ColorImage> {
+    let cache_path = thumbnail_cache_path(source_path, cache_directory?);
+    let cache_metadata = std::fs::metadata(&cache_path).ok()?;
+    if cache_metadata.len() > THUMBNAIL_CACHE_MAX_BYTES || cache_metadata.len() < 44 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry.take(4_194_305).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 4_194_304 {
+    let mut contents = Vec::with_capacity(cache_metadata.len() as usize);
+    File::open(cache_path)
+        .ok()?
+        .read_to_end(&mut contents)
+        .ok()?;
+    if contents.get(..8)? != THUMBNAIL_CACHE_MAGIC {
         return None;
     }
+    let source_size = u64::from_le_bytes(contents.get(8..16)?.try_into().ok()?);
+    let source_modified = u128::from_le_bytes(contents.get(16..32)?.try_into().ok()?);
+    let path_length = u32::from_le_bytes(contents.get(32..36)?.try_into().ok()?) as usize;
+    if source_size != source_metadata.len()
+        || source_modified != modified_nanos(source_metadata)
+        || path_length > 32_768
+    {
+        return None;
+    }
+    let expected_path = source_path.to_string_lossy().to_lowercase();
+    let path_end = 36usize.checked_add(path_length)?;
+    if contents.get(36..path_end)? != expected_path.as_bytes() {
+        return None;
+    }
+    let width = u32::from_le_bytes(contents.get(path_end..path_end + 4)?.try_into().ok()?);
+    let height = u32::from_le_bytes(contents.get(path_end + 4..path_end + 8)?.try_into().ok()?);
+    if width == 0 || height == 0 || width > 320 || height > 320 {
+        return None;
+    }
+    let pixels = contents.get(path_end + 8..)?;
+    if pixels.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        pixels,
+    ))
+}
+
+fn save_cached_thumbnail(
+    source_path: &Path,
+    source_metadata: &std::fs::Metadata,
+    image: &egui::ColorImage,
+    cache_directory: &Path,
+) {
+    if image.size[0] == 0 || image.size[1] == 0 || image.size.iter().any(|size| *size > 320) {
+        return;
+    }
+    let normalized_path = source_path.to_string_lossy().to_lowercase();
+    let Ok(path_bytes_length) = u32::try_from(normalized_path.len()) else {
+        return;
+    };
+    if path_bytes_length > 32_768 {
+        return;
+    }
+    if std::fs::create_dir_all(cache_directory).is_err() {
+        return;
+    }
+    let cache_path = thumbnail_cache_path(source_path, cache_directory);
+    let Ok(mut file) = File::create(cache_path) else {
+        return;
+    };
+    let width = image.size[0] as u32;
+    let height = image.size[1] as u32;
+    let mut pixels = Vec::with_capacity(image.pixels.len() * 4);
+    for pixel in &image.pixels {
+        pixels.extend_from_slice(&pixel.to_array());
+    }
+    let _ = file
+        .write_all(THUMBNAIL_CACHE_MAGIC)
+        .and_then(|()| file.write_all(&source_metadata.len().to_le_bytes()))
+        .and_then(|()| file.write_all(&modified_nanos(source_metadata).to_le_bytes()))
+        .and_then(|()| file.write_all(&path_bytes_length.to_le_bytes()))
+        .and_then(|()| file.write_all(normalized_path.as_bytes()))
+        .and_then(|()| file.write_all(&width.to_le_bytes()))
+        .and_then(|()| file.write_all(&height.to_le_bytes()))
+        .and_then(|()| file.write_all(&pixels));
+}
+
+fn thumbnail_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -1062,11 +1508,10 @@ fn thumbnail_rgba(path: &Path) -> Option<egui::ColorImage> {
     }
     let thumbnail = image.thumbnail(320, 320).to_rgba8();
     let size = [thumbnail.width() as usize, thumbnail.height() as usize];
-    let pixels = thumbnail
-        .pixels()
-        .map(|pixel| Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3]))
-        .collect();
-    Some(egui::ColorImage { size, pixels })
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        thumbnail.as_raw(),
+    ))
 }
 
 fn fold_search(value: &str) -> String {
@@ -1252,9 +1697,15 @@ impl eframe::App for ManagerApp {
             let selected = self.selected.len();
             ui.horizontal(|ui| {
                 ui.label(format!("{visible} visível(is) | {selected} selecionado(s)"));
-                if self.scan_receiver.is_some() && !self.scan_complete {
+                if self.candidate_scan_pending {
                     ui.spinner();
-                    ui.label(format!("Lendo ZIPs... {} item(ns)", self.items.len()));
+                    ui.label("Procurando pastas mods...");
+                } else if self.scan_receiver.is_some() && !self.scan_complete {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Carregando ZIPs e miniaturas... {} item(ns)",
+                        self.items.len()
+                    ));
                 } else if self.scan_complete && self.active_directory.is_some() {
                     ui.label(format!("Leitura concluida: {} ZIP(s).", self.scan_total));
                 }
@@ -1414,10 +1865,12 @@ impl eframe::App for ManagerApp {
                 });
                 return;
             }
+            let mut visible_thumbnail_paths = HashSet::new();
             egui::ScrollArea::vertical().show_rows(ui, 54.0, visible.len(), |ui, row_range| {
                 for row_index in row_range {
                     let item_index = visible[row_index];
                     let item = self.items[item_index].clone();
+                    visible_thumbnail_paths.insert(item.path.clone());
                     let is_selected = self.selected.contains(&item.path);
                     let duplicate = duplicates.contains(&item.name.to_lowercase());
                     let is_detail = self.detail_path.as_ref() == Some(&item.path);
@@ -1452,9 +1905,7 @@ impl eframe::App for ManagerApp {
                                     self.selected.remove(&item.path);
                                 }
                             }
-                            if self.scan_complete && self.thumbnails_ready {
-                                self.load_thumbnail(context, &item);
-                            }
+                            self.load_thumbnail(context, &item);
                             let (image_rect, _) = ui
                                 .allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
                             preview_rect = image_rect;
@@ -1536,6 +1987,11 @@ impl eframe::App for ManagerApp {
                         }
                     }
                 }
+            });
+            let detail_path = self.detail_path.as_ref();
+            self.thumbnail_cache.retain(|path, _| {
+                visible_thumbnail_paths.contains(path)
+                    || (self.details_open && detail_path == Some(path))
             });
         });
         if let Some(preview) = &mut self.preview {
@@ -1645,7 +2101,7 @@ impl eframe::App for ManagerApp {
         }
         if self.args.timing && !self.window_drawn_reported {
             eprintln!(
-                "[timing] first_window_draw_ms={}",
+                "[timing] first_update_frame_ms={}",
                 self.timing_started.elapsed().as_millis()
             );
             self.window_drawn_reported = true;
@@ -1660,10 +2116,6 @@ impl eframe::App for ManagerApp {
                 self.timing_started.elapsed().as_millis()
             );
             self.first_row_reported = true;
-        }
-        if self.scan_complete && !self.thumbnails_ready {
-            self.thumbnails_ready = true;
-            context.request_repaint();
         }
     }
 }
@@ -1750,11 +2202,13 @@ mod tests {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "beamng-mods-gui-test-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".test-work")
+            .join(format!(
+                "gui-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(&path).expect("temporary directory");
         path
     }
@@ -1763,6 +2217,68 @@ mod tests {
         std::fs::create_dir_all(directory).expect("zip directory");
         create_zip(&directory.join(name), &[("vehicles/car/main.dae", b"")])
             .expect("recognized zip");
+    }
+
+    #[test]
+    fn thumbnail_cache_round_trips_and_invalidates_changed_archives() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let cache = root.join("cache");
+        std::fs::write(&source, b"archive one").expect("source");
+        let metadata = std::fs::metadata(&source).expect("metadata");
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]);
+        save_cached_thumbnail(&source, &metadata, &image, &cache);
+
+        assert!(cached_thumbnail_is_valid(&source, &metadata, Some(&cache)));
+        let cached = load_cached_thumbnail(&source, &metadata, Some(&cache)).expect("cached image");
+        assert_eq!(cached.size, [2, 1]);
+        assert_eq!(cached.pixels[0].to_array(), [255, 0, 0, 255]);
+        assert_eq!(cached.pixels[1].to_array(), [0, 255, 0, 255]);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("source handle")
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .expect("update source timestamp");
+        let changed_time = std::fs::metadata(&source).expect("changed timestamp");
+        assert_eq!(changed_time.len(), metadata.len());
+        assert_ne!(modified_nanos(&changed_time), modified_nanos(&metadata));
+        assert!(!cached_thumbnail_is_valid(
+            &source,
+            &changed_time,
+            Some(&cache)
+        ));
+        assert!(load_cached_thumbnail(&source, &changed_time, Some(&cache)).is_none());
+
+        save_cached_thumbnail(&source, &changed_time, &image, &cache);
+        std::fs::write(&source, b"archive changed").expect("modify source");
+        let changed_metadata = std::fs::metadata(&source).expect("changed metadata");
+        assert!(!cached_thumbnail_is_valid(
+            &source,
+            &changed_metadata,
+            Some(&cache)
+        ));
+        assert!(load_cached_thumbnail(&source, &changed_metadata, Some(&cache)).is_none());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn thumbnail_decode_resizes_to_a_bounded_image() {
+        use image::ImageEncoder;
+
+        let pixels = vec![128u8; 640 * 320 * 4];
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&pixels, 640, 320, image::ExtendedColorType::Rgba8)
+            .expect("encode fixture");
+
+        let thumbnail = thumbnail_color_image(&encoded).expect("decode thumbnail");
+        assert_eq!(thumbnail.size, [320, 160]);
     }
 
     #[test]
