@@ -32,14 +32,54 @@ pub const MANAGED_FOLDERS: [&str; 9] = [
 ];
 pub const MAX_METADATA_BYTES: u64 = 1_048_576;
 const MAX_INFO_JSON_FILES: usize = 5;
+const MAX_CLASSIFICATION_PATHS: usize = 256;
 pub const WHAT_CHANGES_TAGS: [&str; 7] = [
+    "Mapa",
+    "Veículo",
+    "Mecânica",
     "UI",
     "Gráfico",
-    "Mecânica",
-    "Biblioteca",
-    "Veículo",
-    "Mapa",
     "Som",
+    "Biblioteca",
+];
+const BASE_VEHICLE_FOLDERS: &[&str] = &[
+    "200bx",
+    "autobello",
+    "barstow",
+    "bastion",
+    "bluebuck",
+    "bolide",
+    "burnside",
+    "citybus",
+    "covet",
+    "dseries",
+    "etkc",
+    "etki",
+    "etk800",
+    "etk900",
+    "fullsize",
+    "hseries",
+    "hopper",
+    "kseries",
+    "lansdale",
+    "legran",
+    "miramar",
+    "midsize",
+    "mule",
+    "moonhawk",
+    "pessima",
+    "pessima2",
+    "pickup",
+    "pigeon",
+    "roamer",
+    "sbr",
+    "scintilla",
+    "soliad_wendover",
+    "sunburst",
+    "van",
+    "vivace",
+    "wendover",
+    "wigeon",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -467,6 +507,7 @@ fn read_archive(
     let mut has_mod_info = false;
     let mut has_vehicle_info = false;
     let mut has_vehicle_path = false;
+    let mut has_art_path = false;
     let mut vehicle_folders = HashSet::new();
     let mut preferred_thumbnail = None;
     let mut fallback_thumbnail = None;
@@ -515,7 +556,7 @@ fn read_archive(
             }
         }
         if normalized.starts_with("vehicles/") {
-            if !has_vehicle_path {
+            if !has_vehicle_path && paths.len() < MAX_CLASSIFICATION_PATHS {
                 paths.push("vehicles/".to_owned());
                 has_vehicle_path = true;
             }
@@ -524,12 +565,22 @@ fn read_archive(
                 .nth(1)
                 .filter(|folder| !folder.is_empty())
             {
-                if vehicle_folders.insert(folder.to_owned()) {
+                if vehicle_folders.insert(folder.to_owned())
+                    && paths.len() < MAX_CLASSIFICATION_PATHS
+                {
                     paths.push(format!("vehicles/{folder}/_"));
                 }
             }
         }
-        if is_classification_path(&normalized) {
+        if normalized.starts_with("art/")
+            && !normalized.starts_with("art/sound/")
+            && !has_art_path
+            && paths.len() < MAX_CLASSIFICATION_PATHS
+        {
+            paths.push("art/__assets__".to_owned());
+            has_art_path = true;
+        }
+        if is_classification_path(&normalized) && paths.len() < MAX_CLASSIFICATION_PATHS {
             paths.push(normalized);
         }
     }
@@ -693,9 +744,13 @@ fn is_classification_path(path: &str) -> bool {
     path.starts_with("ui/")
         || path.starts_with("lua/ge/extensions/ui/")
         || path.starts_with("levels/")
-        || path.starts_with("gameplay/missions/")
+        || path.starts_with("gameplay/")
         || path.starts_with("lua/vehicle/powertrain/")
         || path.starts_with("lua/vehicle/extensions/")
+        || path.starts_with("vehicles/common/")
+        || (path.starts_with("vehicles/") && path.ends_with(".jbeam"))
+        || (path.starts_with("vehicles/") && path.ends_with(".dae"))
+        || is_vehicle_info_json(path)
         || path.ends_with(".pc")
         || path.contains("/art/sound/")
         || path.starts_with("art/sound/")
@@ -930,7 +985,7 @@ fn append_dependency_values(value: &Value, output: &mut Vec<String>) {
 }
 
 fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
-    let mut labels = HashSet::new();
+    let mut metadata_labels = HashSet::new();
     let mut library_signal = false;
     for tag in &metadata.tags {
         let value = tag.to_lowercase();
@@ -960,67 +1015,134 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                 if label == "Biblioteca" {
                     library_signal = true;
                 } else {
-                    labels.insert(label);
+                    metadata_labels.insert(label);
                 }
             }
         }
     }
-    for raw_path in paths {
-        let path = raw_path.to_lowercase();
-        if path.starts_with("ui/") || path.starts_with("lua/ge/extensions/ui/") {
-            labels.insert("UI");
-        }
-        if path.starts_with("art/")
-            || path.contains("/art/")
-            || path.starts_with("lua/ge/extensions/graphics/")
-            || path
-                .split('/')
-                .any(|part| matches!(part, "postfx" | "shaders" | "reshade"))
-        {
-            labels.insert("Gráfico");
-        }
-        if path.starts_with("lua/vehicle/")
-            || (path.starts_with("lua/ge/extensions/")
-                && !path.starts_with("lua/ge/extensions/ui/"))
-            || path.starts_with("gameplay/")
-        {
-            labels.insert("Mecânica");
-        }
-        if path.starts_with("vehicles/common/")
-            || path.starts_with("lua/common/")
-            || (path.starts_with("lua/ge/extensions/")
-                && !path.starts_with("lua/ge/extensions/ui/"))
-        {
-            library_signal = true;
-        }
-        if path.starts_with("vehicles/")
-            && path != "vehicles/"
-            && !path.starts_with("vehicles/common/")
-        {
-            labels.insert("Veículo");
-        }
-        if path.starts_with("levels/") || path.starts_with("gameplay/missions/") {
-            labels.insert("Mapa");
-        }
-        if path.contains("/art/sound/")
-            || path.starts_with("art/sound/")
-            || [".wav", ".ogg", ".mp3", ".flac"]
-                .iter()
-                .any(|suffix| path.ends_with(suffix))
-        {
-            labels.insert("Som");
-        }
-    }
-    let has_own_content = ["UI", "Gráfico", "Veículo", "Mapa", "Som"]
+    let paths: Vec<_> = paths.iter().map(|path| path.to_lowercase()).collect();
+    let vehicle_folders: HashSet<_> = paths
         .iter()
-        .any(|label| labels.contains(label));
-    if library_signal && !has_own_content {
+        .filter_map(|path| {
+            let mut parts = path.split('/');
+            (parts.next() == Some("vehicles"))
+                .then(|| parts.next())
+                .flatten()
+                .filter(|folder| !folder.is_empty())
+        })
+        .collect();
+    let has_vehicle_folder = !vehicle_folders.is_empty();
+    let new_vehicle_folders: Vec<_> = vehicle_folders
+        .iter()
+        .filter(|folder| {
+            !is_base_vehicle_folder(folder)
+                && !folder.contains("trailer")
+                && paths.iter().any(|path| {
+                    path.starts_with(&format!("vehicles/{folder}/"))
+                        && (path.ends_with(".jbeam")
+                            || path.ends_with(".dae")
+                            || path.ends_with("/info.json"))
+                })
+        })
+        .collect();
+    let has_new_vehicle = new_vehicle_folders.len() == 1;
+    let has_map =
+        metadata_labels.contains("Mapa") || paths.iter().any(|path| path.starts_with("levels/"));
+    let has_mechanics = metadata_labels.contains("Mecânica")
+        || paths.iter().any(|path| {
+            path.starts_with("lua/vehicle/")
+                || (path.starts_with("lua/ge/extensions/")
+                    && !path.starts_with("lua/ge/extensions/ui/"))
+                || path.starts_with("gameplay/")
+                || (path.starts_with("vehicles/")
+                    && path.ends_with(".jbeam")
+                    && path
+                        .split('/')
+                        .nth(1)
+                        .is_some_and(|folder| folder != "common" && is_base_vehicle_folder(folder)))
+        });
+    let has_ui = metadata_labels.contains("UI")
+        || paths
+            .iter()
+            .any(|path| path.starts_with("ui/") || path.starts_with("lua/ge/extensions/ui/"));
+    let has_standalone_graphics = metadata_labels.contains("Gráfico")
+        || paths.iter().any(|path| {
+            path.starts_with("postfx/")
+                || path.starts_with("shaders/")
+                || path.starts_with("reshade/")
+                || path.starts_with("art/postfx/")
+                || path.starts_with("art/shaders/")
+                || path.starts_with("art/reshade/")
+                || path.starts_with("lua/ge/extensions/graphics/")
+                || (path.starts_with("art/") && !path.starts_with("art/sound/"))
+        });
+    let has_standalone_sound = metadata_labels.contains("Som")
+        || paths.iter().any(|path| {
+            path.starts_with("sounds/")
+                || path.starts_with("audio/")
+                || path.starts_with("art/sound/")
+                || [".wav", ".ogg", ".mp3", ".flac"]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix))
+        });
+    library_signal |= paths
+        .iter()
+        .any(|path| path.starts_with("vehicles/common/") || path.starts_with("lua/common/"));
+    let bundled_vehicle_or_map_assets = has_vehicle_folder || has_map;
+    let mut labels = HashSet::new();
+    if has_map {
+        labels.insert("Mapa");
+    }
+    if has_new_vehicle {
+        labels.insert("Veículo");
+    }
+    if has_mechanics && !has_new_vehicle {
+        labels.insert("Mecânica");
+    }
+    if has_ui {
+        labels.insert("UI");
+    }
+    if has_standalone_graphics && !bundled_vehicle_or_map_assets {
+        labels.insert("Gráfico");
+    }
+    if has_standalone_sound && !bundled_vehicle_or_map_assets {
+        labels.insert("Som");
+    }
+    let has_own_content = !labels.is_empty();
+    if (library_signal || metadata_labels.contains("Biblioteca")) && !has_own_content {
         labels.insert("Biblioteca");
     }
     WHAT_CHANGES_TAGS
         .iter()
         .copied()
         .filter(|tag| labels.contains(tag))
+        .take(3)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_base_vehicle_folder(folder: &str) -> bool {
+    folder == "common" || BASE_VEHICLE_FOLDERS.contains(&folder)
+}
+
+pub fn matches_what_changes_filter(
+    tags: &[String],
+    selected: &str,
+    include_secondary: bool,
+) -> bool {
+    selected == "Todas"
+        || tags
+            .iter()
+            .take(if include_secondary { 3 } else { 1 })
+            .any(|tag| tag == selected)
+}
+
+pub fn canonical_what_changes(tags: &[String]) -> Vec<String> {
+    WHAT_CHANGES_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| tags.iter().any(|candidate| candidate == tag))
+        .take(3)
         .map(str::to_owned)
         .collect()
 }
@@ -1252,7 +1374,9 @@ fn classify(base_name: &str, entry_paths: &[String], metadata: &Metadata) -> (St
         .iter()
         .any(|path| path.starts_with("gameplay/missions/"));
     let has_mechanics_code = paths.iter().any(|path| {
-        path.starts_with("lua/vehicle/powertrain/") || path.starts_with("lua/vehicle/extensions/")
+        path.starts_with("lua/vehicle/powertrain/")
+            || path.starts_with("lua/vehicle/extensions/")
+            || path.starts_with("lua/ge/extensions/graphics/")
     });
     let has_graphics = paths.iter().any(|path| {
         path.split('/')
@@ -1937,7 +2061,7 @@ mod tests {
         let paths_item = inspect_mod(&paths_archive).expect("inspect paths");
         assert_eq!(
             paths_item.what_changes,
-            ["UI", "Gráfico", "Mecânica", "Veículo", "Mapa", "Som"].map(str::to_owned)
+            ["Mapa", "Veículo", "UI"].map(str::to_owned)
         );
 
         let metadata_archive = root.join("metadata-tags.zip");
@@ -1998,6 +2122,110 @@ mod tests {
         let library_item = inspect_mod(&shared_library).expect("inspect shared library");
         assert_eq!(library_item.what_changes, ["Biblioteca"]);
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn primary_tags_prioritize_map_and_new_vehicles_and_ignore_bundled_assets() {
+        let root = temp_dir();
+        let archive = root.join("combined.zip");
+        create_zip(
+            &archive,
+            &[
+                (
+                    "mod_info/test/info.json",
+                    br#"{"tags":["map","vehicle","mechanics","UI","graphics","sound","library"]}"#,
+                ),
+                ("levels/test/main.level.json", b""),
+                ("levels/test/art/materials.json", b""),
+                ("levels/test/art/sound/ambient.ogg", b""),
+                ("vehicles/custom_car/main.dae", b""),
+                ("vehicles/custom_car/main.jbeam", b""),
+                ("vehicles/custom_car/art/materials.json", b""),
+                ("vehicles/custom_car/sounds/engine.ogg", b""),
+                ("ui/modules/example.js", b""),
+            ],
+        )
+        .expect("combined zip");
+
+        let item = inspect_mod(&archive).expect("inspect combined");
+        assert_eq!(item.what_changes, ["Mapa", "Veículo", "UI"]);
+        assert_eq!(item.what_changes.len(), 3);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn existing_vehicle_parts_are_mechanics_not_new_vehicles_or_asset_tags() {
+        let root = temp_dir();
+        let archive = root.join("bastion-parts.zip");
+        create_zip(
+            &archive,
+            &[
+                ("vehicles/bastion/parts/engine.jbeam", b""),
+                ("vehicles/bastion/art/materials.json", b""),
+                ("vehicles/bastion/art/sound/engine.ogg", b""),
+            ],
+        )
+        .expect("parts zip");
+
+        let item = inspect_mod(&archive).expect("inspect parts");
+        assert_eq!(item.what_changes, ["Mecânica"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn base_vehicle_mods_are_not_mislabeled_as_new_vehicles() {
+        let root = temp_dir();
+        let archive = root.join("animated-wipers.zip");
+        create_zip(
+            &archive,
+            &[
+                ("vehicles/autobello/wipers.dae", b""),
+                ("vehicles/autobello/art/materials.json", b""),
+                ("lua/vehicle/extensions/controller/wipers.lua", b""),
+                ("art/sound/wiper.wav", b""),
+            ],
+        )
+        .expect("base vehicle mod zip");
+
+        let item = inspect_mod(&archive).expect("inspect base vehicle mod");
+        assert_eq!(item.what_changes, ["Mecânica"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn multi_vehicle_parts_pack_is_not_mislabeled_as_a_new_car() {
+        let root = temp_dir();
+        let archive = root.join("animated-wipers.zip");
+        create_zip(
+            &archive,
+            &[
+                ("vehicles/bx/wiper.dae", b""),
+                ("vehicles/ccf/wiper.jbeam", b""),
+                ("vehicles/legran/wiper.dae", b""),
+                ("lua/vehicle/extensions/controller/wipers.lua", b""),
+            ],
+        )
+        .expect("multi-vehicle parts zip");
+
+        let item = inspect_mod(&archive).expect("inspect multi-vehicle parts");
+        assert_eq!(item.what_changes, ["Mecânica"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn primary_tag_filter_excludes_secondary_tags_unless_requested() {
+        let tags = ["Mapa", "Veículo", "Mecânica"].map(str::to_owned);
+        assert!(matches_what_changes_filter(&tags, "Mapa", false));
+        assert!(!matches_what_changes_filter(&tags, "Veículo", false));
+        assert!(matches_what_changes_filter(&tags, "Veículo", true));
+        assert!(matches_what_changes_filter(&tags, "Todas", false));
+
+        assert_eq!(
+            canonical_what_changes(
+                &["Som", "UI", "Mapa", "Veículo", "Mecânica"].map(str::to_owned)
+            ),
+            ["Mapa", "Veículo", "Mecânica"].map(str::to_owned)
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use beamng_mods::{
-    candidate_mods_paths, create_zip, destination_path, duplicate_groups, execute_moves,
-    find_conflicts, inspect_info_json_keys, inspect_mod_with_metrics, inspect_mod_with_source,
-    inspect_mod_with_thumbnail, inspect_mod_with_thumbnail_and_metrics, validate_disabled_path,
-    ModItem, ModState, SourceState, CATEGORIES, MANAGED_FOLDERS, WHAT_CHANGES_TAGS,
+    candidate_mods_paths, canonical_what_changes, create_zip, destination_path, duplicate_groups,
+    execute_moves, find_conflicts, inspect_info_json_keys, inspect_mod_with_metrics,
+    inspect_mod_with_source, inspect_mod_with_thumbnail, inspect_mod_with_thumbnail_and_metrics,
+    matches_what_changes_filter, validate_disabled_path, ModItem, ModState, SourceState,
+    CATEGORIES, MANAGED_FOLDERS, WHAT_CHANGES_TAGS,
 };
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
@@ -20,14 +21,84 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-const STATE_ACTIVE: Color32 = Color32::from_rgb(30, 123, 52);
-const STATE_DISABLED: Color32 = Color32::from_rgb(107, 114, 128);
 const STATE_REVIEW: Color32 = Color32::from_rgb(180, 83, 9);
 const STATE_IGNORED: Color32 = Color32::from_rgb(185, 28, 28);
-const CONFLICT_BACKGROUND: Color32 = Color32::from_rgb(255, 244, 224);
+const APP_BACKGROUND: Color32 = Color32::from_rgb(30, 37, 43);
+const TABLE_HEADER_BACKGROUND: Color32 = Color32::from_rgb(23, 29, 34);
+const TABLE_ROW_ODD: Color32 = Color32::from_rgb(35, 43, 50);
+const TABLE_ROW_EVEN: Color32 = Color32::from_rgb(41, 50, 58);
+const TABLE_ROW_SELECTED: Color32 = Color32::from_rgb(48, 65, 78);
+const FIELD_BACKGROUND: Color32 = Color32::from_rgb(20, 25, 29);
+const CONTROL_BORDER: Color32 = Color32::from_rgb(56, 66, 75);
+const PRIMARY_TEXT: Color32 = Color32::from_rgb(226, 232, 240);
+const MUTED_TEXT: Color32 = Color32::from_rgb(148, 163, 184);
+const FOOTER_BACKGROUND: Color32 = Color32::from_rgb(220, 226, 231);
+const FOOTER_TEXT: Color32 = Color32::from_rgb(30, 37, 43);
+const FOOTER_MUTED_TEXT: Color32 = Color32::from_rgb(84, 110, 122);
+const DUPLICATE_ACCENT: Color32 = Color32::from_rgb(245, 158, 11);
+const ACTION_BLUE: Color32 = Color32::from_rgb(33, 150, 243);
+const ACTION_GREEN: Color32 = Color32::from_rgb(76, 175, 80);
+const ACTION_CORAL: Color32 = Color32::from_rgb(229, 115, 115);
+const ACTION_SLATE: Color32 = Color32::from_rgb(84, 110, 122);
+const ACTION_SECONDARY: Color32 = Color32::from_rgb(241, 245, 249);
+const PLACEHOLDER_BACKGROUND: Color32 = Color32::from_rgb(226, 232, 240);
 const MAX_THUMBNAIL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SCAN_EVENTS_PER_FRAME: usize = 32;
+const WHAT_CHANGES_CACHE_VERSION: u64 = 2;
+
+fn apply_dark_theme(context: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(PRIMARY_TEXT);
+    visuals.panel_fill = APP_BACKGROUND;
+    visuals.window_fill = APP_BACKGROUND;
+    visuals.extreme_bg_color = FIELD_BACKGROUND;
+    visuals.faint_bg_color = TABLE_ROW_ODD;
+    visuals.selection.bg_fill = Color32::from_rgb(48, 83, 112);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, PRIMARY_TEXT);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, CONTROL_BORDER);
+    visuals.widgets.noninteractive.bg_fill = TABLE_ROW_ODD;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, CONTROL_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, PRIMARY_TEXT);
+    visuals.widgets.inactive.bg_fill = FIELD_BACKGROUND;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, CONTROL_BORDER);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, PRIMARY_TEXT);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 66, 75);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, MUTED_TEXT);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(48, 83, 112);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACTION_BLUE);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.open.bg_fill = TABLE_HEADER_BACKGROUND;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, CONTROL_BORDER);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, PRIMARY_TEXT);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.rounding = egui::Rounding::same(4.0_f32);
+    }
+    context.set_visuals(visuals);
+}
+
+fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    fill: Color32,
+    text: Color32,
+    border: Color32,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).color(text))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, border)),
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -778,6 +849,7 @@ struct ScanMetrics {
 
 #[derive(Clone)]
 struct WhatChangesCacheEntry {
+    version: u64,
     size_bytes: u64,
     modified_nanos: u128,
     tags: Vec<String>,
@@ -810,12 +882,14 @@ struct ManagerApp {
     state_filter: String,
     subfolder_filter: String,
     what_changes_filter: String,
+    include_secondary_tags: bool,
     visible_indices_cache: Vec<usize>,
     cached_search: String,
     cached_category_filter: String,
     cached_state_filter: String,
     cached_subfolder_filter: String,
     cached_what_changes_filter: String,
+    cached_include_secondary_tags: bool,
     visible_cache_dirty: bool,
     sort_column: SortColumn,
     sort_ascending: bool,
@@ -846,7 +920,7 @@ struct ManagerApp {
 
 impl ManagerApp {
     fn new(context: &eframe::CreationContext<'_>, args: Args, timing_started: Instant) -> Self {
-        context.egui_ctx.set_visuals(egui::Visuals::light());
+        apply_dark_theme(&context.egui_ctx);
         let active_directory = args.mods_path.clone();
         let candidate_scan_pending = active_directory.is_none();
         let (candidate_sender, candidate_receiver) = mpsc::sync_channel(1);
@@ -870,12 +944,14 @@ impl ManagerApp {
             state_filter: "Todos".to_owned(),
             subfolder_filter: "Todas".to_owned(),
             what_changes_filter: "Todas".to_owned(),
+            include_secondary_tags: false,
             visible_indices_cache: Vec::new(),
             cached_search: String::new(),
             cached_category_filter: String::new(),
             cached_state_filter: String::new(),
             cached_subfolder_filter: String::new(),
             cached_what_changes_filter: String::new(),
+            cached_include_secondary_tags: false,
             visible_cache_dirty: true,
             sort_column: SortColumn::Title,
             sort_ascending: true,
@@ -897,7 +973,7 @@ impl ManagerApp {
             thumbnail_missing: HashSet::new(),
             preview: None,
             toast: None,
-            details_open: true,
+            details_open: false,
             detail_path: None,
             timing_started,
             window_drawn_reported: false,
@@ -1455,13 +1531,14 @@ impl ManagerApp {
         self.what_changes_cache.insert(
             key.clone(),
             WhatChangesCacheEntry {
+                version: WHAT_CHANGES_CACHE_VERSION,
                 size_bytes: item.size_bytes,
                 modified_nanos: item.modified_nanos,
                 tags: computed_tags,
             },
         );
         if let Some(overrides) = self.tag_overrides.get(&key) {
-            item.what_changes.clone_from(overrides);
+            item.what_changes = canonical_what_changes(overrides);
         }
     }
 
@@ -1571,6 +1648,7 @@ impl ManagerApp {
             || self.cached_state_filter != self.state_filter
             || self.cached_subfolder_filter != self.subfolder_filter
             || self.cached_what_changes_filter != self.what_changes_filter
+            || self.cached_include_secondary_tags != self.include_secondary_tags
             || self.cached_sort_column != self.sort_column
             || self.cached_sort_ascending != self.sort_ascending;
         if self.visible_cache_dirty || filters_changed {
@@ -1587,11 +1665,11 @@ impl ManagerApp {
                             || item.state.label() == self.state_filter)
                         && (self.subfolder_filter == "Todas"
                             || subfolder_label(item) == self.subfolder_filter)
-                        && (self.what_changes_filter == "Todas"
-                            || item
-                                .what_changes
-                                .iter()
-                                .any(|tag| tag == &self.what_changes_filter))
+                        && matches_what_changes_filter(
+                            &item.what_changes,
+                            &self.what_changes_filter,
+                            self.include_secondary_tags,
+                        )
                         && (search.is_empty()
                             || [
                                 item.title.as_str(),
@@ -1642,6 +1720,7 @@ impl ManagerApp {
                 .clone_from(&self.subfolder_filter);
             self.cached_what_changes_filter
                 .clone_from(&self.what_changes_filter);
+            self.cached_include_secondary_tags = self.include_secondary_tags;
             self.cached_sort_column = self.sort_column;
             self.cached_sort_ascending = self.sort_ascending;
             self.visible_cache_dirty = false;
@@ -1955,18 +2034,37 @@ impl ManagerApp {
     ) {
         let width = self.column_widths[column_index];
         let text = if self.sort_column == column {
-            format!("{label} {}", if self.sort_ascending { "▲" } else { "▼" })
+            format!(
+                "{label} [{}]",
+                if self.sort_ascending { "A-Z" } else { "Z-A" }
+            )
         } else {
             label.to_owned()
         };
-        let response = ui
-            .add_sized(
-                [width, 22.0],
-                egui::Label::new(text)
-                    .sense(egui::Sense::click())
-                    .selectable(false),
-            )
-            .on_hover_text("Clique para ordenar; arraste o divisor à direita para redimensionar.");
+        let response = ui.allocate_ui_with_layout(
+            egui::vec2(width, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let label_response = ui
+                    .add_sized(
+                        [width - 6.0, 22.0],
+                        egui::Label::new(text)
+                            .sense(egui::Sense::click())
+                            .selectable(false)
+                            .truncate(),
+                    )
+                    .on_hover_text(
+                        "Clique para ordenar; arraste o divisor à direita para redimensionar.",
+                    );
+                let resize = ui
+                    .allocate_response(egui::vec2(6.0, 22.0), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                    .on_hover_text("Arraste para redimensionar esta coluna.");
+                (label_response, resize)
+            },
+        );
+        let (response, resize) = response.inner;
         if response.clicked() {
             if self.sort_column == column {
                 self.sort_ascending = !self.sort_ascending;
@@ -1976,10 +2074,6 @@ impl ManagerApp {
             }
             self.visible_cache_dirty = true;
         }
-        let resize = ui
-            .allocate_response(egui::vec2(6.0, 22.0), egui::Sense::drag())
-            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-            .on_hover_text("Arraste para redimensionar esta coluna.");
         if resize.drag_started() {
             self.column_resize_origin = Some((column_index, width));
         }
@@ -2160,7 +2254,9 @@ fn normalized_item_path(path: &Path) -> String {
 }
 
 fn cached_tags_match(item: &ModItem, cached: &WhatChangesCacheEntry) -> bool {
-    cached.size_bytes == item.size_bytes && cached.modified_nanos == item.modified_nanos
+    cached.version == WHAT_CHANGES_CACHE_VERSION
+        && cached.size_bytes == item.size_bytes
+        && cached.modified_nanos == item.modified_nanos
 }
 
 fn load_what_changes_cache() -> HashMap<String, WhatChangesCacheEntry> {
@@ -2192,6 +2288,7 @@ fn load_what_changes_cache() -> HashMap<String, WhatChangesCacheEntry> {
             Some((
                 path.clone(),
                 WhatChangesCacheEntry {
+                    version: entry.get("version")?.as_u64()?,
                     size_bytes: entry.get("size_bytes")?.as_u64()?,
                     modified_nanos: entry.get("modified_nanos")?.as_str()?.parse().ok()?,
                     tags: entry
@@ -2221,6 +2318,7 @@ fn save_what_changes_cache(cache: &HashMap<String, WhatChangesCacheEntry>) -> Re
             (
                 key.clone(),
                 serde_json::json!({
+                    "version": entry.version,
                     "size_bytes": entry.size_bytes,
                     "modified_nanos": entry.modified_nanos.to_string(),
                     "tags": entry.tags,
@@ -2258,15 +2356,14 @@ fn load_tag_overrides() -> HashMap<String, Vec<String>> {
     object
         .iter()
         .filter_map(|(path, tags)| {
-            Some((
-                path.clone(),
-                tags.as_array()?
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .filter(|tag| WHAT_CHANGES_TAGS.contains(&tag.as_str()))
-                    .collect(),
-            ))
+            let tags: Vec<_> = tags
+                .as_array()?
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .filter(|tag| WHAT_CHANGES_TAGS.contains(&tag.as_str()))
+                .collect();
+            Some((path.clone(), canonical_what_changes(&tags)))
         })
         .collect()
 }
@@ -2511,14 +2608,13 @@ fn fold_search(value: &str) -> String {
 }
 
 fn draw_placeholder(ui: &egui::Ui, rect: egui::Rect) {
-    ui.painter()
-        .rect_filled(rect, 2.0, Color32::from_rgb(238, 240, 243));
+    ui.painter().rect_filled(rect, 4.0, PLACEHOLDER_BACKGROUND);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "MOD",
         egui::FontId::proportional(10.0),
-        STATE_DISABLED,
+        FOOTER_TEXT,
     );
 }
 
@@ -2536,6 +2632,90 @@ fn add_list_cell(ui: &mut egui::Ui, width: f32, text: &str) {
             egui::Label::new(text).truncate().selectable(false),
         )
         .on_hover_text(text);
+}
+
+fn add_what_changes_cell(ui: &mut egui::Ui, width: f32, tags: &[String]) {
+    let response = ui.allocate_ui_with_layout(
+        egui::vec2(width, 50.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            if let Some(primary) = tags.first() {
+                ui.add_sized(
+                    [width, 25.0],
+                    egui::Label::new(RichText::new(primary).strong().color(Color32::WHITE))
+                        .truncate()
+                        .selectable(false),
+                );
+            }
+            if tags.len() > 1 {
+                ui.add_sized(
+                    [width, 18.0],
+                    egui::Label::new(
+                        RichText::new(tags[1..].join(", "))
+                            .size(11.0)
+                            .color(MUTED_TEXT),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            }
+        },
+    );
+    response.response.on_hover_text(tags.join(", "));
+}
+
+fn draw_search_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center() - egui::vec2(1.0, 1.0);
+    painter.circle_stroke(center, 5.0_f32, egui::Stroke::new(1.6_f32, MUTED_TEXT));
+    painter.line_segment(
+        [center + egui::vec2(3.5, 3.5), center + egui::vec2(7.0, 7.0)],
+        egui::Stroke::new(1.6_f32, MUTED_TEXT),
+    );
+}
+
+fn custom_checkbox(ui: &mut egui::Ui, checked: &mut bool, enabled: bool) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+        if response.clicked() {
+            *checked = !*checked;
+        }
+        let painter = ui.painter();
+        let border = if response.hovered() {
+            Color32::WHITE
+        } else {
+            MUTED_TEXT
+        };
+        painter.rect_filled(
+            rect,
+            3.0,
+            if *checked {
+                ACTION_BLUE
+            } else {
+                Color32::TRANSPARENT
+            },
+        );
+        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.2_f32, border));
+        if *checked {
+            painter.line_segment(
+                [
+                    rect.left_top() + egui::vec2(4.0, 9.0),
+                    rect.left_top() + egui::vec2(7.0, 12.0),
+                ],
+                egui::Stroke::new(1.6_f32, Color32::WHITE),
+            );
+            painter.line_segment(
+                [
+                    rect.left_top() + egui::vec2(7.0, 12.0),
+                    rect.left_top() + egui::vec2(14.0, 5.0),
+                ],
+                egui::Stroke::new(1.6_f32, Color32::WHITE),
+            );
+        }
+        response
+    })
+    .inner
 }
 
 fn subfolder_label(item: &ModItem) -> &str {
@@ -2566,7 +2746,13 @@ fn format_size(bytes: u64) -> String {
 impl eframe::App for ManagerApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_scan_events(context);
-        egui::TopBottomPanel::top("filters").show(context, |ui| {
+        egui::TopBottomPanel::top("filters")
+            .frame(
+                egui::Frame::default()
+                    .fill(APP_BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
+            )
+            .show(context, |ui| {
             if self.args.demo {
                 if let Some(path) = &self.active_directory {
                     ui.colored_label(
@@ -2580,7 +2766,11 @@ impl eframe::App for ManagerApp {
             }
             ui.horizontal(|ui| {
                 ui.label("Buscar");
-                ui.add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut self.search));
+                draw_search_icon(ui);
+                ui.add_sized(
+                    [240.0, 28.0],
+                    egui::TextEdit::singleline(&mut self.search).hint_text("Buscar mods..."),
+                );
                 ui.label("Categoria");
                 egui::ComboBox::from_id_salt("category-filter")
                     .selected_text(&self.category_filter)
@@ -2603,6 +2793,8 @@ impl eframe::App for ManagerApp {
                             ui.selectable_value(&mut self.state_filter, state.to_owned(), state);
                         }
                     });
+            });
+            ui.horizontal(|ui| {
                 ui.label("Subpasta");
                 egui::ComboBox::from_id_salt("subfolder-filter")
                     .selected_text(&self.subfolder_filter)
@@ -2635,65 +2827,108 @@ impl eframe::App for ManagerApp {
                             ui.selectable_value(&mut self.what_changes_filter, tag.to_owned(), tag);
                         }
                     });
-                if ui
-                    .button(if self.details_open {
-                        "Ocultar detalhes"
-                    } else {
-                        "Mostrar detalhes"
-                    })
-                    .clicked()
-                {
+                ui.checkbox(&mut self.include_secondary_tags, "Incluir secundárias")
+                    .on_hover_text(
+                        "Quando ativado, o filtro também considera as etiquetas secundárias.",
+                    );
+                let (switch_rect, switch_response) =
+                    ui.allocate_exact_size(egui::vec2(40.0, 22.0), egui::Sense::click());
+                if switch_response.clicked() {
                     self.details_open = !self.details_open;
                 }
+                let switch_fill = if self.details_open {
+                    ACTION_BLUE
+                } else {
+                    CONTROL_BORDER
+                };
+                ui.painter().rect_filled(switch_rect, 11.0, switch_fill);
+                let knob_x = if self.details_open {
+                    switch_rect.right() - 11.0
+                } else {
+                    switch_rect.left() + 11.0
+                };
+                ui.painter().circle_filled(
+                    egui::pos2(knob_x, switch_rect.center().y),
+                    8.0,
+                    Color32::WHITE,
+                );
+                switch_response.on_hover_text("Mostrar ou ocultar os detalhes do mod selecionado");
+                ui.label("Mostrar detalhes");
             });
+            ui.small("Marque as caixas para ações por seleção; ações do filtro afetam todos os resultados visíveis. Movimentações sempre mostram prévia.");
         });
         self.refresh_catalog_caches();
-        egui::TopBottomPanel::bottom("footer").show(context, |ui| {
-            ui.horizontal(|ui| {
+        egui::TopBottomPanel::bottom("footer")
+            .frame(
+                egui::Frame::default()
+                    .fill(FOOTER_BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
+            )
+            .show(context, |ui| {
+            ui.style_mut().visuals.override_text_color = Some(FOOTER_TEXT);
+            ui.horizontal_wrapped(|ui| {
                 let selected_count = self
                     .items
                     .iter()
                     .filter(|item| item.recognized && self.selected.contains(&item.path))
                     .count();
-                if ui
-                    .add_enabled(selected_count > 0, egui::Button::new("Ativar selecionados"))
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Ativar selecionados",
+                    selected_count > 0,
+                    ACTION_BLUE,
+                    Color32::WHITE,
+                    ACTION_BLUE,
+                )
+                .clicked()
                 {
                     self.open_preview(SourceState::Active);
                 }
-                if ui
-                    .add_enabled(
-                        selected_count > 0,
-                        egui::Button::new("Desativar selecionados"),
-                    )
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Desativar selecionados",
+                    selected_count > 0,
+                    ACTION_CORAL,
+                    Color32::WHITE,
+                    ACTION_CORAL,
+                )
+                .clicked()
                 {
                     self.open_preview(SourceState::Disabled);
                 }
-                if ui
-                    .add_enabled(
-                        !self.visible_indices_cache.is_empty(),
-                        egui::Button::new("Ativar filtro"),
-                    )
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Ativar todos visíveis",
+                    !self.visible_indices_cache.is_empty(),
+                    ACTION_GREEN,
+                    Color32::WHITE,
+                    ACTION_GREEN,
+                )
+                .clicked()
                 {
                     self.open_filter_preview(SourceState::Active);
                 }
-                if ui
-                    .add_enabled(
-                        !self.visible_indices_cache.is_empty(),
-                        egui::Button::new("Desativar filtro"),
-                    )
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Desativar todos visíveis",
+                    !self.visible_indices_cache.is_empty(),
+                    ACTION_SLATE,
+                    Color32::WHITE,
+                    ACTION_SLATE,
+                )
+                .clicked()
                 {
                     self.open_filter_preview(SourceState::Disabled);
                 }
-                if ui
-                    .add_enabled(
-                        selected_count > 0,
-                        egui::Button::new("Organizar selecionados por categoria"),
-                    )
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Organizar selecionados por categoria",
+                    selected_count > 0,
+                    ACTION_SECONDARY,
+                    FOOTER_TEXT,
+                    MUTED_TEXT,
+                )
+                .clicked()
                 {
                     self.open_category_preview();
                 }
@@ -2702,32 +2937,66 @@ impl eframe::App for ManagerApp {
                         .iter()
                         .any(|item| &item.path == path && item.source_state == SourceState::Active)
                 });
-                if ui
-                    .add_enabled(
-                        has_active_duplicates,
-                        egui::Button::new("Desativar cópias extras"),
-                    )
-                    .clicked()
+                if action_button(
+                    ui,
+                    "Revisar cópias extras",
+                    has_active_duplicates,
+                    ACTION_SECONDARY,
+                    FOOTER_TEXT,
+                    MUTED_TEXT,
+                )
+                .clicked()
                 {
                     self.open_duplicate_preview();
                 }
-                if ui.button("Selecionar visíveis").clicked() {
+                if action_button(
+                    ui,
+                    "Selecionar visíveis",
+                    true,
+                    ACTION_SECONDARY,
+                    FOOTER_TEXT,
+                    MUTED_TEXT,
+                )
+                .clicked()
+                {
                     for index in self.visible_indices_cache.iter().copied() {
                         if self.items[index].recognized {
                             self.selected.insert(self.items[index].path.clone());
                         }
                     }
                 }
-                if ui.button("Desmarcar visíveis").clicked() {
+                if action_button(
+                    ui,
+                    "Desmarcar visíveis",
+                    true,
+                    ACTION_SECONDARY,
+                    FOOTER_TEXT,
+                    MUTED_TEXT,
+                )
+                .clicked()
+                {
                     for index in self.visible_indices_cache.iter().copied() {
                         self.selected.remove(&self.items[index].path);
                     }
+                }
+                if action_button(
+                    ui,
+                    "Limpar seleção",
+                    selected_count > 0,
+                    ACTION_SECONDARY,
+                    FOOTER_TEXT,
+                    MUTED_TEXT,
+                )
+                .clicked()
+                {
+                    self.selected.clear();
                 }
                 ui.separator();
                 if let Some(active) = &self.active_directory {
                     let short_path = truncate_path(active, 48);
                     ui.label(
-                        RichText::new(format!("Pasta atual: {short_path}")).color(STATE_DISABLED),
+                        RichText::new(format!("Pasta atual: {short_path}"))
+                            .color(FOOTER_MUTED_TEXT),
                     )
                     .on_hover_text(active.display().to_string());
                 }
@@ -2739,11 +3008,31 @@ impl eframe::App for ManagerApp {
                 }
             });
             let visible = self.visible_indices_cache.len();
-            let selected = self.selected.len();
+            let selected_total = self
+                .items
+                .iter()
+                .filter(|item| item.recognized && self.selected.contains(&item.path))
+                .count();
+            let selected_visible = self
+                .visible_indices_cache
+                .iter()
+                .filter(|index| {
+                    let item = &self.items[**index];
+                    item.recognized && self.selected.contains(&item.path)
+                })
+                .count();
+            let hidden_selected = selected_total.saturating_sub(selected_visible);
             ui.horizontal(|ui| {
                 let (active, disabled) = self.visible_state_counts();
+                let selection_summary = if hidden_selected == 0 {
+                    format!("{selected_visible} selecionados")
+                } else {
+                    format!(
+                        "{selected_visible} selecionados visíveis | {hidden_selected} ocultos"
+                    )
+                };
                 ui.label(format!(
-                    "{visible} visíveis | {selected} selecionados | {active} ativos / {disabled} desativados"
+                    "{visible} visíveis | {selection_summary} | {active} ativos / {disabled} desativados"
                 ));
             });
             egui::CollapsingHeader::new("Resumo por grupo")
@@ -2845,11 +3134,16 @@ impl eframe::App for ManagerApp {
                             ui.horizontal_wrapped(|ui| {
                                 for tag in &item.tags {
                                     egui::Frame::default()
-                                        .fill(Color32::from_rgb(230, 235, 242))
+                                        .fill(Color32::from_rgb(56, 66, 75))
                                         .rounding(egui::Rounding::same(6.0))
                                         .inner_margin(egui::Margin::symmetric(7.0, 3.0))
                                         .show(ui, |ui| {
-                                            ui.add(egui::Label::new(tag).selectable(false));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(tag).color(PRIMARY_TEXT),
+                                                )
+                                                .selectable(false),
+                                            );
                                         });
                                 }
                             });
@@ -2859,13 +3153,18 @@ impl eframe::App for ManagerApp {
                                     .selectable(false),
                             );
                             ui.horizontal_wrapped(|ui| {
-                                for tag in &item.what_changes {
+                                for (index, tag) in item.what_changes.iter().enumerate() {
+                                    let label = if index == 0 {
+                                        RichText::new(tag).strong().color(Color32::WHITE)
+                                    } else {
+                                        RichText::new(tag).size(11.0).color(MUTED_TEXT)
+                                    };
                                     egui::Frame::default()
-                                        .fill(Color32::from_rgb(223, 239, 230))
+                                        .fill(Color32::from_rgb(35, 75, 58))
                                         .rounding(egui::Rounding::same(6.0))
                                         .inner_margin(egui::Margin::symmetric(7.0, 3.0))
                                         .show(ui, |ui| {
-                                            ui.add(egui::Label::new(tag).selectable(false));
+                                            ui.add(egui::Label::new(label).selectable(false));
                                         });
                                 }
                             });
@@ -2873,7 +3172,11 @@ impl eframe::App for ManagerApp {
                             ui.horizontal_wrapped(|ui| {
                                 for tag in WHAT_CHANGES_TAGS {
                                     let mut checked = edited_tags.iter().any(|value| value == tag);
-                                    if ui.checkbox(&mut checked, tag).changed() {
+                                    let response = ui.add_enabled(
+                                        checked || edited_tags.len() < 3,
+                                        egui::Checkbox::new(&mut checked, tag),
+                                    );
+                                    if response.changed() {
                                         if checked {
                                             edited_tags.push(tag.to_owned());
                                         } else {
@@ -2882,11 +3185,7 @@ impl eframe::App for ManagerApp {
                                     }
                                 }
                             });
-                            let canonical_tags: Vec<_> = WHAT_CHANGES_TAGS
-                                .iter()
-                                .filter(|tag| edited_tags.iter().any(|value| value == **tag))
-                                .map(|tag| (*tag).to_owned())
-                                .collect();
+                            let canonical_tags = canonical_what_changes(&edited_tags);
                             if canonical_tags != item.what_changes {
                                 manual_tag_update = Some((item.path.clone(), Some(canonical_tags)));
                             }
@@ -2988,22 +3287,34 @@ impl eframe::App for ManagerApp {
                 self.show_folder_picker(ui);
                 return;
             }
+            if self.state_filter == "Duplicados" {
+                ui.colored_label(
+                    STATE_REVIEW,
+                    "Duplicados confirmados: a marca âmbar indica cópias idênticas. Use “Revisar cópias extras” para conferir a prévia; caixas marcadas são apenas seleção.",
+                );
+            }
             let duplicates = self.duplicate_paths_cache.clone();
             let visible = self.visible_indices_cache.clone();
             let column_widths = self.column_widths;
-            ui.horizontal(|ui| {
-                ui.add_sized([22.0, 20.0], egui::Label::new(""));
-                ui.add_sized([40.0, 20.0], egui::Label::new("Prévia"));
-                self.sort_header(ui, "Mod", SortColumn::Title, 0);
-                self.sort_header(ui, "Autor", SortColumn::Author, 1);
-                self.sort_header(ui, "Versão", SortColumn::Version, 2);
-                self.sort_header(ui, "Categoria", SortColumn::Category, 3);
-                self.sort_header(ui, "Subpasta", SortColumn::Subfolder, 4);
-                self.sort_header(ui, "O que muda", SortColumn::WhatChanges, 5);
-                self.sort_header(ui, "Estado", SortColumn::State, 6);
-                self.sort_header(ui, "Tamanho", SortColumn::Size, 7);
-            });
-            ui.separator();
+            egui::Frame::default()
+                .fill(TABLE_HEADER_BACKGROUND)
+                .stroke(egui::Stroke::new(1.0_f32, CONTROL_BORDER))
+                .inner_margin(egui::Margin::symmetric(0.0, 5.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.horizontal(|ui| {
+                        ui.add_sized([22.0, 20.0], egui::Label::new(""));
+                        ui.add_sized([40.0, 20.0], egui::Label::new(""));
+                        self.sort_header(ui, "Mod", SortColumn::Title, 0);
+                        self.sort_header(ui, "Autor", SortColumn::Author, 1);
+                        self.sort_header(ui, "Versão", SortColumn::Version, 2);
+                        self.sort_header(ui, "Categoria", SortColumn::Category, 3);
+                        self.sort_header(ui, "Subpasta", SortColumn::Subfolder, 4);
+                        self.sort_header(ui, "O que muda", SortColumn::WhatChanges, 5);
+                        self.sort_header(ui, "Estado", SortColumn::State, 6);
+                        self.sort_header(ui, "Tamanho", SortColumn::Size, 7);
+                    });
+                });
             if visible.is_empty() && self.scan_complete {
                 ui.centered_and_justified(|ui| {
                     ui.label("Nenhum item corresponde aos filtros atuais.");
@@ -3019,12 +3330,12 @@ impl eframe::App for ManagerApp {
                     let is_selected = self.selected.contains(&item.path);
                     let duplicate = duplicates.contains(&item.path);
                     let is_detail = self.detail_path.as_ref() == Some(&item.path);
-                    let fill = if duplicate {
-                        CONFLICT_BACKGROUND
-                    } else if is_detail {
-                        Color32::from_rgb(235, 242, 250)
+                    let fill = if is_detail {
+                        TABLE_ROW_SELECTED
+                    } else if row_index % 2 == 0 {
+                        TABLE_ROW_ODD
                     } else {
-                        Color32::TRANSPARENT
+                        TABLE_ROW_EVEN
                     };
                     let available_width = ui.available_width();
                     let (row_rect, row_response) = ui.allocate_exact_size(
@@ -3032,18 +3343,32 @@ impl eframe::App for ManagerApp {
                         egui::Sense::click(),
                     );
                     ui.painter().rect_filled(row_rect, 0.0, fill);
+                    if duplicate {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                row_rect.min,
+                                egui::pos2(row_rect.min.x + 3.0, row_rect.max.y),
+                            ),
+                            0.0,
+                            DUPLICATE_ACCENT,
+                        );
+                    }
                     let mut checkbox_rect = egui::Rect::NOTHING;
                     let mut preview_rect = egui::Rect::NOTHING;
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         ui.horizontal(|ui| {
                             ui.set_min_height(54.0);
                             let mut checked = is_selected;
-                            let checkbox = ui.add_enabled(
-                                item.recognized,
-                                egui::Checkbox::without_text(&mut checked),
+                            let checkbox = ui.allocate_ui_with_layout(
+                                egui::vec2(22.0, 50.0),
+                                egui::Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                ),
+                                |ui| custom_checkbox(ui, &mut checked, item.recognized),
                             );
-                            checkbox_rect = checkbox.rect;
-                            if checkbox.changed() {
+                            checkbox_rect = checkbox.inner.rect;
+                            if checkbox.inner.clicked() {
                                 if checked {
                                     self.selected.insert(item.path.clone());
                                 } else {
@@ -3055,14 +3380,11 @@ impl eframe::App for ManagerApp {
                                 .allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
                             preview_rect = image_rect;
                             if let Some(texture) = self.thumbnail_cache.get(&item.path) {
-                                ui.painter().image(
-                                    texture.id(),
+                                ui.put(
                                     image_rect,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    Color32::WHITE,
+                                    egui::Image::new(texture)
+                                        .fit_to_exact_size(image_rect.size())
+                                        .rounding(egui::Rounding::same(4.0)),
                                 );
                             } else {
                                 draw_placeholder(ui, image_rect);
@@ -3074,7 +3396,9 @@ impl eframe::App for ManagerApp {
                                     ui.add_sized(
                                         [column_widths[0], 26.0],
                                         egui::Label::new(
-                                            RichText::new(truncate_text(&item.title, 30)).strong(),
+                                            RichText::new(truncate_text(&item.title, 30))
+                                                .strong()
+                                                .color(Color32::WHITE),
                                         )
                                         .truncate()
                                         .selectable(false),
@@ -3084,7 +3408,7 @@ impl eframe::App for ManagerApp {
                                         egui::Label::new(
                                             RichText::new(truncate_text(&item.name, 34))
                                                 .size(11.0)
-                                                .color(STATE_DISABLED),
+                                                .color(MUTED_TEXT),
                                         )
                                         .truncate()
                                         .selectable(false),
@@ -3109,20 +3433,33 @@ impl eframe::App for ManagerApp {
                             );
                             add_list_cell(ui, column_widths[3], &item.category);
                             add_list_cell(ui, column_widths[4], subfolder_label(&item));
-                            add_list_cell(ui, column_widths[5], &item.what_changes.join(", "));
-                            let state_color = match item.state {
-                                ModState::Active => STATE_ACTIVE,
-                                ModState::Disabled => STATE_DISABLED,
-                                ModState::Ignored => STATE_IGNORED,
+                            add_what_changes_cell(ui, column_widths[5], &item.what_changes);
+                            let (state_label, state_color) = match item.state {
+                                ModState::Active => ("Ativo", ACTION_GREEN),
+                                ModState::Disabled => ("Desativado", ACTION_SLATE),
+                                ModState::Ignored => ("Ignorado", STATE_IGNORED),
                             };
-                            let state_response = ui.add_sized(
-                                [column_widths[6], 50.0],
-                                egui::Label::new(
-                                    RichText::new(item.state.label()).color(state_color),
+                            let state_response = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(column_widths[6], 50.0),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Button::new(
+                                                RichText::new(state_label)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(state_color)
+                                            .stroke(egui::Stroke::NONE)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .sense(egui::Sense::hover()),
+                                        )
+                                    },
                                 )
-                                .truncate()
-                                .selectable(false),
-                            );
+                                .inner;
                             if duplicate {
                                 state_response.on_hover_text(
                                     "Duplicado confirmado por nome, tamanho, hash e comparação dos bytes.",
@@ -3144,6 +3481,7 @@ impl eframe::App for ManagerApp {
                         if let Some(pointer) = context.pointer_interact_pos() {
                             if !checkbox_rect.contains(pointer) && !preview_rect.contains(pointer) {
                                 self.detail_path = Some(item.path.clone());
+                                self.details_open = true;
                             }
                         }
                     }
@@ -3542,7 +3880,7 @@ mod tests {
             .iter()
             .filter_map(|entry| entry.item.as_ref())
             .filter(|item| item.name == "duplicate.zip")
-            .all(|item| item.what_changes.len() == 3));
+            .all(|item| item.what_changes == ["Mapa", "UI"]));
         let report = render_tag_report(&entries);
         assert!(report.contains("Ativa/nested"));
         assert!(report.contains("Desativados/nested"));
@@ -3638,11 +3976,15 @@ mod tests {
             evidence: String::new(),
         };
         let cached = WhatChangesCacheEntry {
+            version: WHAT_CHANGES_CACHE_VERSION,
             size_bytes: 20,
             modified_nanos: 100,
             tags: vec!["UI".to_owned()],
         };
         assert!(cached_tags_match(&item, &cached));
+        let mut obsolete_cache = cached.clone();
+        obsolete_cache.version -= 1;
+        assert!(!cached_tags_match(&item, &obsolete_cache));
         item.modified_nanos += 1;
         assert!(!cached_tags_match(&item, &cached));
         item.modified_nanos = cached.modified_nanos;
