@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- A GUI Rust executa a pré-validação e a movimentação em segundo plano, com progresso por fase/arquivo, bytes do item atual, cancelamento cooperativo em cópias por blocos de 1 MiB e resultados individuais.
+- Fechar a janela durante uma movimentação agora exige uma escolha explícita; o cancelamento aguarda o worker terminar e expor o resultado, e o usuário pode manter a janela aberta.
+- O estado do BeamNG é verificado antes da validação e antes de cada arquivo; se o jogo iniciar no meio do lote, os itens restantes ficam como não tentados.
+- Movimentações no mesmo volume usam um primitivo sem substituição; entre volumes, usam cópia temporária exclusiva, sincronização, validação do ZIP e promoção sem substituir destinos.
+- Conflitos e ZIPs inválidos na pré-validação continuam abortando o lote; falhas durante a movimentação interrompem os itens restantes sem rollback dos itens já concluídos.
+- Foi adicionado um journal local externo às pastas de mods, com identificação por operação e transição por item. A inicialização apenas inspeciona journals e mostra origem, destino, temporários e presença detectada em modo somente leitura; não há retomada, limpeza automática ou apagamento da única cópia.
+- A prioridade das etiquetas agora coloca Gráfico antes de Mecânica; trailers próprios podem ser identificados como Veículo. O cache de etiquetas foi invalidado para recalcular os resultados.
+- `--demo-large` cria 200 ZIPs sintéticos em `%TEMP%`, incluindo dois payloads de 120 MiB e um conflito de destino previamente gerado; nenhum arquivo é removido automaticamente.
+- O harness de benchmark ignora ZIPs reais e foi medido somente com fixtures sintéticas. Os resultados ficam registrados em `STATUS.md`.
+
 ## 0.2.0-rc.2 — 2026-12-01
 
 ### Fixed
