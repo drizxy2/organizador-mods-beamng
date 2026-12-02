@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5 — 2026-12-02
+
+### Fixed
+- `Organizar por categoria` preserva o estado de cada mod: desativados continuam em `mods-desativados` e ativos continuam em `mods`, inclusive em seleções mistas.
+- A prévia de conflitos informa a quantidade bloqueada e que nenhum item será movido; oculta o campo `SIM` e oferece apenas fechar, pois lote bloqueado não pode ser confirmado.
+- As linhas da prévia agora separam nome/estado e origem/destino em colunas compactas, mantendo caminhos completos nos tooltips.
+
+### Validation
+- `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou.
+- `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou.
+- `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (69 testes; 1 benchmark ignorado).
+- `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
+- Revisão manual da GUI em `--demo` e teste E2E com BeamNG real permanecem pendentes; esta publicação é uma prerelease até validação do usuário.
+
 ## 0.2.4 — 2026-12-02
 
 ### Fixed

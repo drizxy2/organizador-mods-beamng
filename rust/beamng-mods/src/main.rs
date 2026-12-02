@@ -2228,8 +2228,7 @@ impl ManagerApp {
             .filter(|item| item.recognized && self.selected.contains(&item.path))
             .filter(|item| {
                 let category_folder = (item.category != "Outros").then_some(item.category.as_str());
-                item.source_state != SourceState::Active
-                    || item.subfolder.as_deref() != category_folder
+                item.subfolder.as_deref() != category_folder
             })
             .cloned()
             .collect();
@@ -2250,8 +2249,7 @@ impl ManagerApp {
             .filter(|item| item.recognized)
             .filter(|item| {
                 let category_folder = (item.category != "Outros").then_some(item.category.as_str());
-                item.source_state != SourceState::Active
-                    || item.subfolder.as_deref() != category_folder
+                item.subfolder.as_deref() != category_folder
             })
             .cloned()
             .collect();
@@ -2314,7 +2312,7 @@ impl ManagerApp {
         let Some(active) = self.active_directory.as_ref() else {
             return;
         };
-        let target_directory = match action {
+        let default_target_directory = match action {
             SourceState::Active => active,
             SourceState::Disabled => self.disabled_directory.as_ref().unwrap_or(active),
         };
@@ -2337,18 +2335,39 @@ impl ManagerApp {
             })
             .collect();
         let mut destinations: HashMap<String, usize> = HashMap::new();
+        let mut planned_destinations = HashMap::with_capacity(candidates.len());
         for item in &candidates {
-            let subfolder = planned_subfolders
+            let target_directory = if organize_by_category {
+                let Some(directory) = category_target_directory(
+                    item.source_state,
+                    active,
+                    self.disabled_directory.as_deref(),
+                ) else {
+                    self.toast = Some(
+                        "A pasta de desativados não está disponível para organizar estes mods."
+                            .to_owned(),
+                    );
+                    return;
+                };
+                directory
+            } else {
+                default_target_directory
+            };
+            let destination_subfolder = planned_subfolders
                 .get(&item.path)
-                .and_then(Option::as_deref)
-                .unwrap_or("");
+                .and_then(Option::as_deref);
+            let destination =
+                match destination_path(target_directory, destination_subfolder, &item.name) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.toast = Some(format!("Destino inválido: {error}"));
+                        return;
+                    }
+                };
             *destinations
-                .entry(format!(
-                    "{}/{}",
-                    subfolder.to_lowercase(),
-                    item.name.to_lowercase()
-                ))
+                .entry(destination_conflict_key(&destination))
                 .or_default() += 1;
+            planned_destinations.insert(item.path.clone(), destination);
         }
         let duplicate_names: HashSet<_> = destinations
             .into_iter()
@@ -2357,27 +2376,17 @@ impl ManagerApp {
             .collect();
         let mut plans = Vec::with_capacity(candidates.len());
         for item in candidates {
-            let destination_subfolder = planned_subfolders
-                .get(&item.path)
-                .and_then(Option::as_deref);
-            let destination =
-                match destination_path(target_directory, destination_subfolder, &item.name) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        self.toast = Some(format!("Destino invalido: {error}"));
-                        return;
-                    }
-                };
+            let Some(destination) = planned_destinations.remove(&item.path) else {
+                self.toast =
+                    Some("Não foi possível montar todos os destinos da prévia.".to_owned());
+                return;
+            };
             let same_path = item.path.to_string_lossy().to_lowercase()
                 == destination.to_string_lossy().to_lowercase();
             let preexisting = !same_path && destination.exists();
-            let destination_key = format!(
-                "{}/{}",
-                destination_subfolder.unwrap_or("").to_lowercase(),
-                item.name.to_lowercase()
-            );
-            let selected_conflict =
-                duplicate_names.contains(&destination_key) || conflicts.contains(&item.path);
+            let selected_conflict = duplicate_names
+                .contains(&destination_conflict_key(&destination))
+                || conflicts.contains(&item.path);
             let conflict = preexisting || selected_conflict;
             let status = if same_path {
                 "Ja esta nesse estado".to_owned()
@@ -4354,6 +4363,8 @@ impl eframe::App for ManagerApp {
                     ui.set_min_width(760.0);
                     ui.heading(&preview.title);
                     let moving_count = preview.plans.iter().filter(|plan| !plan.same_path).count();
+                    let conflict_count = preview.plans.iter().filter(|plan| plan.conflict).count();
+                    let has_conflicts = conflict_count > 0;
                     let total_bytes: u64 = preview
                         .plans
                         .iter()
@@ -4361,7 +4372,7 @@ impl eframe::App for ManagerApp {
                         .map(|plan| plan.item.size_bytes)
                         .sum();
                     ui.label(format!(
-                        "{moving_count} item(ns) · tamanho total {}",
+                        "{moving_count} item(ns) previstos · tamanho total selecionado {}",
                         format_size(total_bytes)
                     ));
                     ui.add(
@@ -4413,8 +4424,14 @@ impl eframe::App for ManagerApp {
                             STATE_REVIEW,
                             "WhatIf: nenhuma pasta ou arquivo será alterado.",
                         );
-                    } else if preview.plans.iter().any(|plan| plan.conflict) {
-                        ui.colored_label(STATE_IGNORED, "Há conflitos; o lote está bloqueado e nada será movido.");
+                    }
+                    if has_conflicts {
+                        ui.colored_label(
+                            STATE_IGNORED,
+                            format!(
+                                "Bloqueado por {conflict_count} conflito(s): 0 de {moving_count} itens serão movidos. Desmarque ou resolva os conflitos e gere uma nova prévia."
+                            ),
+                        );
                     }
                     if !preview.dependency_warnings.is_empty() {
                         ui.separator();
@@ -4440,6 +4457,18 @@ impl eframe::App for ManagerApp {
                     }
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         for plan in &preview.plans {
+                            let source_full = plan.item.path.display().to_string();
+                            let source_relative = self
+                                .active_directory
+                                .as_deref()
+                                .map(|mods| path_relative_to_mods(&plan.item.path, mods))
+                                .unwrap_or_else(|| source_full.clone());
+                            let destination_full = plan.destination.display().to_string();
+                            let destination_relative = self
+                                .active_directory
+                                .as_deref()
+                                .map(|mods| path_relative_to_mods(&plan.destination, mods))
+                                .unwrap_or_else(|| destination_full.clone());
                             egui::Frame::default()
                                 .fill(if plan.conflict {
                                     Color32::from_rgb(74, 35, 40)
@@ -4448,42 +4477,45 @@ impl eframe::App for ManagerApp {
                                 })
                                 .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                                 .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
+                                    ui.horizontal(|ui| {
                                         ui.label(RichText::new(&plan.item.name).strong())
-                                            .on_hover_text(plan.item.path.display().to_string());
-                                        ui.label(plan.item.state.label());
-                                        ui.label("Origem");
-                                        let source_relative = self
-                                            .active_directory
-                                            .as_deref()
-                                            .map(|mods| path_relative_to_mods(&plan.item.path, mods))
-                                            .unwrap_or_else(|| plan.item.path.display().to_string());
-                                        ui.label(source_relative)
-                                            .on_hover_text(plan.item.path.display().to_string());
-                                        ui.label("→");
-                                        ui.label("Destino");
-                                        let destination_relative = self
-                                            .active_directory
-                                            .as_deref()
-                                            .map(|mods| path_relative_to_mods(&plan.destination, mods))
-                                            .unwrap_or_else(|| plan.destination.display().to_string());
-                                        ui.label(destination_relative)
-                                            .on_hover_text(plan.destination.display().to_string());
-                                        let status_color = if plan.conflict
-                                            || plan.status.to_lowercase().contains("erro")
-                                        {
-                                            STATE_IGNORED
+                                            .on_hover_text(&source_full);
+                                        ui.weak(plan.item.state.label());
+                                        if plan.conflict {
+                                            ui.colored_label(STATE_IGNORED, "Conflito")
+                                                .on_hover_text(&plan.status);
                                         } else if plan.same_path {
-                                            MUTED_TEXT
+                                            ui.colored_label(MUTED_TEXT, "Já organizado")
+                                                .on_hover_text(&plan.status);
+                                        } else if self.args.what_if {
+                                            ui.colored_label(STATE_REVIEW, "Simulação")
+                                                .on_hover_text(&plan.status);
                                         } else {
-                                            ACTION_GREEN
-                                        };
-                                        ui.colored_label(status_color, &plan.status);
+                                            ui.colored_label(ACTION_GREEN, "Será movido")
+                                                .on_hover_text(&plan.status);
+                                        }
+                                    });
+                                    ui.columns(2, |columns| {
+                                        columns[0].horizontal(|ui| {
+                                            ui.weak("Origem");
+                                            ui.add(egui::Label::new(source_relative).truncate())
+                                                .on_hover_text(&source_full);
+                                        });
+                                        columns[1].horizontal(|ui| {
+                                            ui.weak("Destino");
+                                            ui.add(egui::Label::new(destination_relative).truncate())
+                                                .on_hover_text(&destination_full);
+                                        });
                                     });
                                 });
                         }
                     });
-                    if preview.confirmation_required && !self.args.what_if && !operation_active {
+                    if confirmation_input_visible(
+                        preview.confirmation_required,
+                        has_conflicts,
+                        self.args.what_if,
+                        operation_active,
+                    ) {
                         ui.horizontal(|ui| {
                             ui.label("Digite SIM para confirmar:");
                             ui.add_sized(
@@ -4505,8 +4537,12 @@ impl eframe::App for ManagerApp {
                         });
                     } else {
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            let has_conflicts = preview.plans.iter().any(|plan| plan.conflict);
+                        if has_conflicts {
+                            if ui.button("Fechar prévia").clicked() {
+                                close_requested = true;
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
                             let dependencies_confirmed = preview.dependency_warnings.is_empty()
                                 || preview.dependency_confirmed;
                             let confirmation_entered = !preview.confirmation_required
@@ -4534,7 +4570,8 @@ impl eframe::App for ManagerApp {
                             if ui.button("Cancelar").clicked() {
                                 close_requested = true;
                             }
-                        });
+                            });
+                        }
                     }
                 });
             if confirm {
@@ -4674,6 +4711,30 @@ fn action_label(action: SourceState) -> &'static str {
     }
 }
 
+fn category_target_directory<'a>(
+    source_state: SourceState,
+    active: &'a Path,
+    disabled: Option<&'a Path>,
+) -> Option<&'a Path> {
+    match source_state {
+        SourceState::Active => Some(active),
+        SourceState::Disabled => disabled,
+    }
+}
+
+fn destination_conflict_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn confirmation_input_visible(
+    confirmation_required: bool,
+    has_conflicts: bool,
+    what_if: bool,
+    operation_active: bool,
+) -> bool {
+    confirmation_required && !has_conflicts && !what_if && !operation_active
+}
+
 fn journal_inspections_needing_attention(
     inspections: &[JournalInspection],
 ) -> impl Iterator<Item = &JournalInspection> {
@@ -4772,6 +4833,54 @@ mod tests {
         assert!(typed_confirmation_required(10, false, false));
         assert!(typed_confirmation_required(1, true, false));
         assert!(typed_confirmation_required(1, false, true));
+    }
+
+    #[test]
+    fn conflicted_preview_does_not_request_unusable_confirmation() {
+        assert!(confirmation_input_visible(true, false, false, false));
+        assert!(!confirmation_input_visible(true, true, false, false));
+        assert!(!confirmation_input_visible(true, false, true, false));
+        assert!(!confirmation_input_visible(true, false, false, true));
+    }
+
+    #[test]
+    fn category_organization_preserves_active_and_disabled_roots() {
+        let root = temp_dir();
+        let active = root.join("mods");
+        let disabled = root.join("mods-desativados");
+        let active_target =
+            category_target_directory(SourceState::Active, &active, Some(&disabled))
+                .expect("active target");
+        let disabled_target =
+            category_target_directory(SourceState::Disabled, &active, Some(&disabled))
+                .expect("disabled target");
+        let active_destination = destination_path(
+            active_target,
+            Some("Mecanica-gameplay"),
+            "synthetic-mod.zip",
+        )
+        .expect("active destination");
+        let disabled_destination = destination_path(
+            disabled_target,
+            Some("Mecanica-gameplay"),
+            "synthetic-mod.zip",
+        )
+        .expect("disabled destination");
+
+        assert_eq!(
+            active_destination,
+            active.join("Mecanica-gameplay").join("synthetic-mod.zip")
+        );
+        assert_eq!(
+            disabled_destination,
+            disabled.join("Mecanica-gameplay").join("synthetic-mod.zip")
+        );
+        assert_ne!(
+            destination_conflict_key(&active_destination),
+            destination_conflict_key(&disabled_destination)
+        );
+        assert!(category_target_directory(SourceState::Disabled, &active, None).is_none());
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
