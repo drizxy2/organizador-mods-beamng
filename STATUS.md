@@ -2,11 +2,28 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
+## Reformulação da GUI Rust — 2026-12-02
+- Estado: Implementado (aguardando teste).
+- Feito: prévia modal centralizada com resumo, caminhos relativos e tooltips completos; confirmação simples até 9 itens e `SIM` a partir de 10, em conflitos e na revisão de cópias extras; barra contextual, menu Ferramentas, filtros com chips e linhas compactas.
+- Segurança preservada: toda movimentação continua passando pela mesma prévia e worker, incluindo validação dos ZIPs, bloqueio quando BeamNG está aberto, destino sem sobrescrita e journal; `db.json` não é acessado.
+- Escopo de teste: fixtures/ZIPs sintéticos da demonstração e testes unitários; nenhuma pasta real de mods ou `db.json` real deve ser acessado.
+- Validação offline: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check`, Clippy com `-D warnings` e build release passaram; `cargo test` passou (66 testes, 1 benchmark ignorado; inclui dois testes GUI novos).
+- Pendente: conferir manualmente a nova GUI em `--demo` com os ZIPs sintéticos; teste E2E com o BeamNG real continua pendente. Nenhum mod real, caminho real de mods ou `db.json` foi acessado.
+- Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
+
+## Preparação da publicação v0.2.3 — 2026-12-02
+- Estado: Em andamento; fonte e Cargo.lock atualizados para `0.2.3`.
+- A publicação será marcada como prerelease no GitHub enquanto a validação manual da GUI em demo e o E2E real permanecerem pendentes.
+- Validação offline: fmt, Clippy (`-D warnings`), 66 testes (1 benchmark ignorado) e build release passaram.
+- Assets locais verificados: `dist\beamng-mods-v0.2.3.exe` (6.692.352 bytes; SHA-256 `aa0461789b94f408f7595a2181b25fd5f4ef1648d216b5ff7171d72e62b94dcd`) e `dist\beamng-mods-v0.2.3-win64.zip` (3.062.110 bytes; SHA-256 `b4a4bb6952aed2a5f52960891954bb7d9fa1e6bf6ed85a569b5525c322027156`). O ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz; ambos os hashes conferem com `dist\SHA256SUMS.txt`.
+- Pendente: commit/tag/push e criação da prerelease GitHub; validação manual da GUI em demo e E2E real continuam pendentes.
+
 ## Release candidate 0.2.1-rc.2 — 2026-12-02
 - Estado: Implementado (aguardando teste); versão candidata, não estável.
+- Descrição da página do GitHub simplificada para destacar a maior rapidez das operações.
 - Versão atualizada para `0.2.1-rc.2` em `Cargo.toml` e `Cargo.lock`; changelog registra as mudanças e validações desta entrega.
 - Validação offline: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou; `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou; `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (51 testes da biblioteca + 13 da GUI; 1 benchmark da biblioteca ignorado); `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
-- Artefatos: `dist\beamng-mods-v0.2.1-rc.2.exe` (SHA-256 `49660051193826e0239dc0e764ea789b9fdb2eebb22c6399ddbb013179fe2315`) e `dist\beamng-mods-v0.2.1-rc.2-win64.zip` (SHA-256 `567e4cc068690089e5751f81a2907e8ee177e54ab944bb08e30a316411347e53`). O ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md`; `dist\SHA256SUMS.txt` registra os dois hashes desta versão e preserva os anteriores.
+- Artefatos: `dist\beamng-mods-v0.2.1-rc.2.exe` (SHA-256 `49660051193826e0239dc0e764ea789b9fdb2eebb22c6399ddbb013179fe2315`) e `dist\beamng-mods-v0.2.1-rc.2-win64.zip` (SHA-256 atualizado `8244b8f7d81ad37304f8f10c5b0c6ee44be82c01f99ef7393e85a67609d3e6c1`). O ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md`; `README-uso.txt` destaca a melhora de velocidade e explica que movimentações entre volumes ainda exigem cópia. O asset `dist\SHA256SUMS.txt` foi atualizado; executável standalone e tag não mudaram.
 - Pendente: revisão humana das heurísticas e E2E com BeamNG real. Nenhum mod real, caminho real de mods ou `db.json` foi acessado; a demonstração de 200 ZIPs não foi gerada.
 - Notion: dry-run do projeto mostrou 0 alterações de checklist (8/11, 72%). Sync live bloqueado pela regra de escopo, que exige uma alteração planejada real; marcos existentes foram preservados.
 

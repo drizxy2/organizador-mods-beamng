@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.3 — 2026-12-02
+
+### Changed
+- A prévia de movimentação é modal, centralizada e bloqueia a lista; resume quantidade/tamanho e mostra caminhos relativos com tooltip dos caminhos completos, conflitos e erros destacados e o aviso sobre `db.json`/BeamNG.
+- A confirmação digitada `SIM` fica reservada para lotes de 10 ou mais itens, conflitos e revisão de cópias extras; conflitos continuam bloqueando qualquer movimentação.
+- Ações por seleção aparecem em uma barra contextual; seleção de itens visíveis foi movida para o checkbox do cabeçalho, e Ferramentas reúne revisão de duplicatas, organização por categoria e ações em lote.
+- Busca, categoria e estado compartilham uma linha; os filtros adicionais ficam no menu Filtros e filtros ativos podem ser limpos individualmente por chips.
+- Linhas mais compactas, etiqueta de estado clicável que abre a prévia e categoria/subpasta reunidas em uma coluna.
+
+### Validation
+- `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou.
+- `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou.
+- `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (66 testes; 1 benchmark da biblioteca ignorado).
+- `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
+- Revisão manual da GUI em `--demo` e teste E2E com BeamNG real permanecem pendentes; esta publicação será uma prerelease até validação do usuário.
+
 ## 0.2.1-rc.2 — 2026-12-02
 
 ### Changed

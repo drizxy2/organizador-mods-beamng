@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -38,7 +38,6 @@ const PRIMARY_TEXT: Color32 = Color32::from_rgb(226, 232, 240);
 const MUTED_TEXT: Color32 = Color32::from_rgb(148, 163, 184);
 const FOOTER_BACKGROUND: Color32 = Color32::from_rgb(220, 226, 231);
 const FOOTER_TEXT: Color32 = Color32::from_rgb(30, 37, 43);
-const FOOTER_MUTED_TEXT: Color32 = Color32::from_rgb(84, 110, 122);
 const DUPLICATE_ACCENT: Color32 = Color32::from_rgb(245, 158, 11);
 const ACTION_BLUE: Color32 = Color32::from_rgb(33, 150, 243);
 const ACTION_GREEN: Color32 = Color32::from_rgb(76, 175, 80);
@@ -121,7 +120,6 @@ enum SortColumn {
     Author,
     Version,
     Category,
-    Subfolder,
     WhatChanges,
     State,
     Size,
@@ -1302,7 +1300,7 @@ struct ManagerApp {
     sort_ascending: bool,
     cached_sort_column: SortColumn,
     cached_sort_ascending: bool,
-    column_widths: [f32; 8],
+    column_widths: [f32; 7],
     column_resize_origin: Option<(usize, f32)>,
     duplicate_paths_cache: HashSet<PathBuf>,
     duplicate_cache_dirty: bool,
@@ -1382,7 +1380,7 @@ impl ManagerApp {
             sort_ascending: true,
             cached_sort_column: SortColumn::Title,
             cached_sort_ascending: true,
-            column_widths: [170.0, 88.0, 65.0, 100.0, 110.0, 220.0, 112.0, 70.0],
+            column_widths: [200.0, 88.0, 65.0, 210.0, 220.0, 90.0, 70.0],
             column_resize_origin: None,
             duplicate_paths_cache: HashSet::new(),
             duplicate_cache_dirty: true,
@@ -2126,10 +2124,10 @@ impl ManagerApp {
                         .cmp(&fold_search(right_item.author.as_deref().unwrap_or(""))),
                     SortColumn::Version => fold_search(left_item.version.as_deref().unwrap_or(""))
                         .cmp(&fold_search(right_item.version.as_deref().unwrap_or(""))),
-                    SortColumn::Category => left_item.category.cmp(&right_item.category),
-                    SortColumn::Subfolder => {
-                        subfolder_label(left_item).cmp(subfolder_label(right_item))
-                    }
+                    SortColumn::Category => left_item
+                        .category
+                        .cmp(&right_item.category)
+                        .then_with(|| subfolder_label(left_item).cmp(subfolder_label(right_item))),
                     SortColumn::WhatChanges => left_item
                         .what_changes
                         .join(", ")
@@ -2173,7 +2171,13 @@ impl ManagerApp {
 
     fn open_preview(&mut self, action: SourceState) {
         let candidates = self.selected_items(action);
-        self.open_preview_for_items(action, candidates, false);
+        self.open_preview_for_items(
+            action,
+            candidates,
+            false,
+            false,
+            format!("{} selecionados", action_label(action)),
+        );
     }
 
     fn open_filter_preview(&mut self, action: SourceState) {
@@ -2184,7 +2188,13 @@ impl ManagerApp {
             .filter(|item| item.recognized && item.state.source() != Some(action))
             .cloned()
             .collect();
-        self.open_preview_for_items(action, candidates, false);
+        self.open_preview_for_items(
+            action,
+            candidates,
+            false,
+            false,
+            format!("{} todos visíveis", action_label(action)),
+        );
     }
 
     fn open_category_preview(&mut self) {
@@ -2199,7 +2209,35 @@ impl ManagerApp {
             })
             .cloned()
             .collect();
-        self.open_preview_for_items(SourceState::Active, candidates, true);
+        self.open_preview_for_items(
+            SourceState::Active,
+            candidates,
+            true,
+            false,
+            "Mover para a categoria".to_owned(),
+        );
+    }
+
+    fn open_visible_category_preview(&mut self) {
+        let candidates: Vec<_> = self
+            .visible_indices_cache
+            .iter()
+            .filter_map(|index| self.items.get(*index))
+            .filter(|item| item.recognized)
+            .filter(|item| {
+                let category_folder = (item.category != "Outros").then_some(item.category.as_str());
+                item.source_state != SourceState::Active
+                    || item.subfolder.as_deref() != category_folder
+            })
+            .cloned()
+            .collect();
+        self.open_preview_for_items(
+            SourceState::Active,
+            candidates,
+            true,
+            false,
+            "Organizar por categoria".to_owned(),
+        );
     }
 
     fn open_duplicate_preview(&mut self) {
@@ -2223,7 +2261,18 @@ impl ManagerApp {
             self.toast = Some("Nao ha copias extras ativas para desativar.".to_owned());
             return;
         }
-        self.open_preview_for_items(SourceState::Disabled, candidates, false);
+        self.open_preview_for_items(
+            SourceState::Disabled,
+            candidates,
+            false,
+            true,
+            "Revisar cópias extras".to_owned(),
+        );
+    }
+
+    fn open_item_preview(&mut self, item: ModItem, action: SourceState) {
+        let title = format!("{} mod", action_label(action));
+        self.open_preview_for_items(action, vec![item], false, false, title);
     }
 
     fn open_preview_for_items(
@@ -2231,6 +2280,8 @@ impl ManagerApp {
         action: SourceState,
         candidates: Vec<ModItem>,
         organize_by_category: bool,
+        duplicate_review: bool,
+        title: String,
     ) {
         if candidates.is_empty() {
             self.toast = Some("Nenhum mod elegivel corresponde a esta acao.".to_owned());
@@ -2324,14 +2375,20 @@ impl ManagerApp {
             });
         }
         let dependency_warnings = dependency_warnings(&self.items, &plans, action);
+        let confirmation_required = typed_confirmation_required(
+            plans.iter().filter(|plan| !plan.same_path).count(),
+            plans.iter().any(|plan| plan.conflict),
+            duplicate_review,
+        );
         self.operation_progress = None;
         self.operation_summary = None;
         self.preview = Some(PreviewState {
-            action,
+            title,
             plans,
             dependency_warnings,
             confirmation: String::new(),
             dependency_confirmed: false,
+            confirmation_required,
         });
     }
 
@@ -2650,11 +2707,12 @@ impl ManagerApp {
 }
 
 struct PreviewState {
-    action: SourceState,
+    title: String,
     plans: Vec<PlannedMove>,
     dependency_warnings: Vec<(String, bool)>,
     confirmation: String,
     dependency_confirmed: bool,
+    confirmation_required: bool,
 }
 
 enum MoveWorkerEvent {
@@ -3191,7 +3249,7 @@ fn placeholder_preview(ui: &mut egui::Ui) {
 fn add_list_cell(ui: &mut egui::Ui, width: f32, text: &str) {
     let _response = ui
         .add_sized(
-            [width, 50.0],
+            [width, 38.0],
             egui::Label::new(text).truncate().selectable(false),
         )
         .on_hover_text(text);
@@ -3199,12 +3257,12 @@ fn add_list_cell(ui: &mut egui::Ui, width: f32, text: &str) {
 
 fn add_what_changes_cell(ui: &mut egui::Ui, width: f32, tags: &[String]) {
     let response = ui.allocate_ui_with_layout(
-        egui::vec2(width, 50.0),
+        egui::vec2(width, 38.0),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             if let Some(primary) = tags.first() {
                 ui.add_sized(
-                    [width, 25.0],
+                    [width, 20.0],
                     egui::Label::new(RichText::new(primary).strong().color(Color32::WHITE))
                         .truncate()
                         .selectable(false),
@@ -3212,7 +3270,7 @@ fn add_what_changes_cell(ui: &mut egui::Ui, width: f32, tags: &[String]) {
             }
             if tags.len() > 1 {
                 ui.add_sized(
-                    [width, 18.0],
+                    [width, 16.0],
                     egui::Label::new(
                         RichText::new(tags[1..].join(", "))
                             .size(11.0)
@@ -3240,10 +3298,12 @@ fn draw_search_icon(ui: &mut egui::Ui) {
 
 fn custom_checkbox(ui: &mut egui::Ui, checked: &mut bool, enabled: bool) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+        let (target_rect, response) =
+            ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
         if response.clicked() {
             *checked = !*checked;
         }
+        let rect = egui::Rect::from_center_size(target_rect.center(), egui::vec2(18.0, 18.0));
         let painter = ui.painter();
         let border = if response.hovered() {
             Color32::WHITE
@@ -3304,6 +3364,59 @@ fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+fn typed_confirmation_required(
+    moving_count: usize,
+    has_conflicts: bool,
+    reviewing_duplicates: bool,
+) -> bool {
+    moving_count >= 10 || has_conflicts || reviewing_duplicates
+}
+
+fn same_path_component(left: Component<'_>, right: Component<'_>) -> bool {
+    match (left, right) {
+        (Component::Prefix(left), Component::Prefix(right)) => left
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy()),
+        (Component::RootDir, Component::RootDir) | (Component::CurDir, Component::CurDir) => true,
+        (Component::Normal(left), Component::Normal(right)) => left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy()),
+        (Component::ParentDir, Component::ParentDir) => true,
+        _ => false,
+    }
+}
+
+fn path_relative_to_mods(path: &Path, mods: &Path) -> String {
+    let base: Vec<_> = mods.components().collect();
+    let target: Vec<_> = path.components().collect();
+    let mut common = 0;
+    while common < base.len()
+        && common < target.len()
+        && same_path_component(base[common], target[common])
+    {
+        common += 1;
+    }
+
+    let mut relative = PathBuf::new();
+    for component in &base[common..] {
+        if matches!(component, Component::Normal(_)) {
+            relative.push("..");
+        } else {
+            return path.display().to_string();
+        }
+    }
+    for component in &target[common..] {
+        match component {
+            Component::Normal(value) => relative.push(value),
+            Component::ParentDir => relative.push(".."),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => return path.display().to_string(),
+        }
+    }
+    relative.display().to_string()
 }
 
 fn journal_item_details(item: &beamng_mods::JournalInspectionItem) -> Vec<String> {
@@ -3410,306 +3523,263 @@ impl eframe::App for ManagerApp {
                     .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
             )
             .show(context, |ui| {
-            if self.args.demo {
-                if let Some(path) = &self.active_directory {
-                    ui.colored_label(
-                        STATE_REVIEW,
-                        format!(
-                            "DEMO segura: somente arquivos sintéticos em {}",
-                            path.parent().unwrap_or(path).display()
-                        ),
-                    );
+                if self.args.demo {
+                    if let Some(path) = &self.active_directory {
+                        ui.colored_label(
+                            STATE_REVIEW,
+                            format!(
+                                "DEMO segura: somente arquivos sintéticos em {}",
+                                path.parent().unwrap_or(path).display()
+                            ),
+                        );
+                    }
                 }
-            }
-            ui.horizontal(|ui| {
-                ui.label("Buscar");
-                draw_search_icon(ui);
-                ui.add_sized(
-                    [240.0, 28.0],
-                    egui::TextEdit::singleline(&mut self.search).hint_text("Buscar mods..."),
-                );
-                ui.label("Categoria");
-                egui::ComboBox::from_id_salt("category-filter")
-                    .selected_text(&self.category_filter)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.category_filter, "Todas".to_owned(), "Todas");
-                        for category in CATEGORIES {
+                ui.horizontal(|ui| {
+                    ui.label("Buscar")
+                        .on_hover_text("Buscar por título, nome do ZIP, autor ou etiqueta.");
+                    draw_search_icon(ui);
+                    ui.add_sized(
+                        [220.0, 28.0],
+                        egui::TextEdit::singleline(&mut self.search).hint_text("Buscar mods..."),
+                    );
+                    ui.label("Categoria");
+                    egui::ComboBox::from_id_salt("category-filter")
+                        .width(150.0)
+                        .selected_text(&self.category_filter)
+                        .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.category_filter,
-                                category.to_owned(),
-                                category,
+                                "Todas".to_owned(),
+                                "Todas",
                             );
-                        }
-                    });
-                ui.label("Estado");
-                egui::ComboBox::from_id_salt("state-filter")
-                    .selected_text(&self.state_filter)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.state_filter, "Todos".to_owned(), "Todos");
-                        for state in ["Ativo", "Desativado", "Ignorado", "Duplicados"] {
-                            ui.selectable_value(&mut self.state_filter, state.to_owned(), state);
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Subpasta");
-                egui::ComboBox::from_id_salt("subfolder-filter")
-                    .selected_text(&self.subfolder_filter)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.subfolder_filter,
-                            "Todas".to_owned(),
-                            "Todas",
-                        );
-                        let subfolders: BTreeSet<_> =
-                            self.items.iter().map(subfolder_label).collect();
-                        for subfolder in subfolders {
-                            ui.selectable_value(
-                                &mut self.subfolder_filter,
-                                subfolder.to_owned(),
-                                subfolder,
-                            );
-                        }
-                    });
-                ui.label("O que muda");
-                egui::ComboBox::from_id_salt("what-changes-filter")
-                    .selected_text(&self.what_changes_filter)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.what_changes_filter,
-                            "Todas".to_owned(),
-                            "Todas",
-                        );
-                        for tag in WHAT_CHANGES_TAGS {
-                            ui.selectable_value(&mut self.what_changes_filter, tag.to_owned(), tag);
-                        }
-                    });
-                ui.checkbox(&mut self.include_secondary_tags, "Incluir secundárias")
-                    .on_hover_text(
-                        "Quando ativado, o filtro também considera as etiquetas secundárias.",
-                    );
-                let (switch_rect, switch_response) =
-                    ui.allocate_exact_size(egui::vec2(40.0, 22.0), egui::Sense::click());
-                if switch_response.clicked() {
-                    self.details_open = !self.details_open;
-                }
-                let switch_fill = if self.details_open {
-                    ACTION_BLUE
-                } else {
-                    CONTROL_BORDER
-                };
-                ui.painter().rect_filled(switch_rect, 11.0, switch_fill);
-                let knob_x = if self.details_open {
-                    switch_rect.right() - 11.0
-                } else {
-                    switch_rect.left() + 11.0
-                };
-                ui.painter().circle_filled(
-                    egui::pos2(knob_x, switch_rect.center().y),
-                    8.0,
-                    Color32::WHITE,
-                );
-                switch_response.on_hover_text("Mostrar ou ocultar os detalhes do mod selecionado");
-                ui.label("Mostrar detalhes");
-            });
-            ui.small("Marque as caixas para ações por seleção; ações do filtro afetam todos os resultados visíveis. Movimentações sempre mostram prévia.");
-        });
-        self.refresh_catalog_caches();
-        egui::TopBottomPanel::bottom("footer")
-            .frame(
-                egui::Frame::default()
-                    .fill(FOOTER_BACKGROUND)
-                    .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
-            )
-            .show(context, |ui| {
-            ui.style_mut().visuals.override_text_color = Some(FOOTER_TEXT);
-            footer_action_row(ui, |ui| {
-                let selected_count = self
-                    .items
-                    .iter()
-                    .filter(|item| item.recognized && self.selected.contains(&item.path))
-                    .count();
-                let actions_enabled = self.operation_receiver.is_none();
-                if action_button(
-                    ui,
-                    "Ativar selecionados",
-                    selected_count > 0 && actions_enabled,
-                    ACTION_BLUE,
-                    Color32::WHITE,
-                    ACTION_BLUE,
-                )
-                .clicked()
-                {
-                    self.open_preview(SourceState::Active);
-                }
-                if action_button(
-                    ui,
-                    "Desativar selecionados",
-                    selected_count > 0 && actions_enabled,
-                    ACTION_CORAL,
-                    Color32::WHITE,
-                    ACTION_CORAL,
-                )
-                .clicked()
-                {
-                    self.open_preview(SourceState::Disabled);
-                }
-                if action_button(
-                    ui,
-                    "Ativar todos visíveis",
-                    !self.visible_indices_cache.is_empty() && actions_enabled,
-                    ACTION_GREEN,
-                    Color32::WHITE,
-                    ACTION_GREEN,
-                )
-                .clicked()
-                {
-                    self.open_filter_preview(SourceState::Active);
-                }
-                if action_button(
-                    ui,
-                    "Desativar todos visíveis",
-                    !self.visible_indices_cache.is_empty() && actions_enabled,
-                    ACTION_SLATE,
-                    Color32::WHITE,
-                    ACTION_SLATE,
-                )
-                .clicked()
-                {
-                    self.open_filter_preview(SourceState::Disabled);
-                }
-                if action_button(
-                    ui,
-                    "Organizar selecionados por categoria",
-                    selected_count > 0 && actions_enabled,
-                    ACTION_SECONDARY,
-                    FOOTER_TEXT,
-                    MUTED_TEXT,
-                )
-                .clicked()
-                {
-                    self.open_category_preview();
-                }
-                let has_active_duplicates = self.duplicate_paths_cache.iter().any(|path| {
-                    self.items
-                        .iter()
-                        .any(|item| &item.path == path && item.source_state == SourceState::Active)
-                });
-                if action_button(
-                    ui,
-                    "Revisar cópias extras",
-                    has_active_duplicates && actions_enabled,
-                    ACTION_SECONDARY,
-                    FOOTER_TEXT,
-                    MUTED_TEXT,
-                )
-                .clicked()
-                {
-                    self.open_duplicate_preview();
-                }
-                if action_button(
-                    ui,
-                    "Selecionar visíveis",
-                    true,
-                    ACTION_SECONDARY,
-                    FOOTER_TEXT,
-                    MUTED_TEXT,
-                )
-                .clicked()
-                {
-                    for index in self.visible_indices_cache.iter().copied() {
-                        if self.items[index].recognized {
-                            self.selected.insert(self.items[index].path.clone());
-                        }
-                    }
-                }
-                if action_button(
-                    ui,
-                    "Desmarcar visíveis",
-                    true,
-                    ACTION_SECONDARY,
-                    FOOTER_TEXT,
-                    MUTED_TEXT,
-                )
-                .clicked()
-                {
-                    for index in self.visible_indices_cache.iter().copied() {
-                        self.selected.remove(&self.items[index].path);
-                    }
-                }
-                if action_button(
-                    ui,
-                    "Limpar seleção",
-                    selected_count > 0,
-                    ACTION_SECONDARY,
-                    FOOTER_TEXT,
-                    MUTED_TEXT,
-                )
-                .clicked()
-                {
-                    self.selected.clear();
-                }
-                ui.separator();
-                if let Some(active) = &self.active_directory {
-                    let short_path = truncate_path(active, 48);
-                    ui.label(
-                        RichText::new(format!("Pasta atual: {short_path}"))
-                            .color(FOOTER_MUTED_TEXT),
-                    )
-                    .on_hover_text(active.display().to_string());
-                }
-                if self.args.what_if {
-                    ui.label(
-                        RichText::new("Modo simulação (-WhatIf): nenhuma alteração será feita")
-                            .color(STATE_REVIEW),
-                    );
-                }
-            });
-            let visible = self.visible_indices_cache.len();
-            let selected_total = self
-                .items
-                .iter()
-                .filter(|item| item.recognized && self.selected.contains(&item.path))
-                .count();
-            let selected_visible = self
-                .visible_indices_cache
-                .iter()
-                .filter(|index| {
-                    let item = &self.items[**index];
-                    item.recognized && self.selected.contains(&item.path)
-                })
-                .count();
-            let hidden_selected = selected_total.saturating_sub(selected_visible);
-            ui.horizontal(|ui| {
-                let (active, disabled) = self.visible_state_counts();
-                let selection_summary = if hidden_selected == 0 {
-                    format!("{selected_visible} selecionados")
-                } else {
-                    format!(
-                        "{selected_visible} selecionados visíveis | {hidden_selected} ocultos"
-                    )
-                };
-                ui.label(format!(
-                    "{visible} visíveis | {selection_summary} | {active} ativos / {disabled} desativados"
-                ));
-            });
-            egui::CollapsingHeader::new("Resumo por grupo")
-                .default_open(false)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("footer-group-summary")
-                        .max_height(90.0)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::horizontal().show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (group, active, disabled) in self.visible_group_counts() {
-                                        ui.label(format!("{group}: {active} ativos / {disabled} desativados"));
-                                    }
-                                });
-                            });
+                            for category in CATEGORIES {
+                                ui.selectable_value(
+                                    &mut self.category_filter,
+                                    category.to_owned(),
+                                    category,
+                                );
+                            }
                         });
+                    ui.label("Estado");
+                    egui::ComboBox::from_id_salt("state-filter")
+                        .width(125.0)
+                        .selected_text(&self.state_filter)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.state_filter,
+                                "Todos".to_owned(),
+                                "Todos",
+                            );
+                            for state in ["Ativo", "Desativado", "Ignorado", "Duplicados"] {
+                                ui.selectable_value(
+                                    &mut self.state_filter,
+                                    state.to_owned(),
+                                    state,
+                                );
+                            }
+                        });
+                    ui.menu_button("Filtros", |ui| {
+                        ui.label("Subpasta");
+                        egui::ComboBox::from_id_salt("subfolder-filter")
+                            .selected_text(&self.subfolder_filter)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.subfolder_filter,
+                                    "Todas".to_owned(),
+                                    "Todas",
+                                );
+                                let subfolders: BTreeSet<_> =
+                                    self.items.iter().map(subfolder_label).collect();
+                                for subfolder in subfolders {
+                                    ui.selectable_value(
+                                        &mut self.subfolder_filter,
+                                        subfolder.to_owned(),
+                                        subfolder,
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        ui.label("O que muda");
+                        egui::ComboBox::from_id_salt("what-changes-filter")
+                            .selected_text(&self.what_changes_filter)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.what_changes_filter,
+                                    "Todas".to_owned(),
+                                    "Todas",
+                                );
+                                for tag in WHAT_CHANGES_TAGS {
+                                    ui.selectable_value(
+                                        &mut self.what_changes_filter,
+                                        tag.to_owned(),
+                                        tag,
+                                    );
+                                }
+                            });
+                        ui.checkbox(&mut self.include_secondary_tags, "Incluir secundárias")
+                            .on_hover_text("Também considera as etiquetas secundárias ao filtrar.");
+                    });
+                    let actions_enabled = self.operation_receiver.is_none();
+                    let has_active_duplicates = self.duplicate_paths_cache.iter().any(|path| {
+                        self.items.iter().any(|item| {
+                            &item.path == path && item.source_state == SourceState::Active
+                        })
+                    });
+                    ui.menu_button("Ferramentas", |ui| {
+                        if ui
+                            .add_enabled(
+                                has_active_duplicates && actions_enabled,
+                                egui::Button::new("Revisar cópias extras"),
+                            )
+                            .clicked()
+                        {
+                            self.open_duplicate_preview();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.visible_indices_cache.is_empty() && actions_enabled,
+                                egui::Button::new("Organizar por categoria"),
+                            )
+                            .clicked()
+                        {
+                            self.open_visible_category_preview();
+                        }
+                        ui.menu_button("Ações em lote", |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.visible_indices_cache.is_empty() && actions_enabled,
+                                    egui::Button::new("Ativar todos visíveis"),
+                                )
+                                .clicked()
+                            {
+                                self.open_filter_preview(SourceState::Active);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.visible_indices_cache.is_empty() && actions_enabled,
+                                    egui::Button::new("Desativar todos visíveis"),
+                                )
+                                .clicked()
+                            {
+                                self.open_filter_preview(SourceState::Disabled);
+                            }
+                        });
+                    });
                 });
-        });
+                ui.horizontal_wrapped(|ui| {
+                    if !self.search.trim().is_empty()
+                        && ui
+                            .button(format!(
+                                "Busca: {} ✕",
+                                truncate_text(self.search.trim(), 20)
+                            ))
+                            .clicked()
+                    {
+                        self.search.clear();
+                    }
+                    if self.category_filter != "Todas"
+                        && ui
+                            .button(format!("Categoria: {} ✕", self.category_filter))
+                            .clicked()
+                    {
+                        self.category_filter = "Todas".to_owned();
+                    }
+                    if self.state_filter != "Todos"
+                        && ui
+                            .button(format!("Estado: {} ✕", self.state_filter))
+                            .clicked()
+                    {
+                        self.state_filter = "Todos".to_owned();
+                    }
+                    if self.subfolder_filter != "Todas"
+                        && ui
+                            .button(format!("Subpasta: {} ✕", self.subfolder_filter))
+                            .clicked()
+                    {
+                        self.subfolder_filter = "Todas".to_owned();
+                    }
+                    if self.what_changes_filter != "Todas"
+                        && ui
+                            .button(format!("O que muda: {} ✕", self.what_changes_filter))
+                            .clicked()
+                    {
+                        self.what_changes_filter = "Todas".to_owned();
+                    }
+                    if self.include_secondary_tags && ui.button("Secundárias ✕").clicked() {
+                        self.include_secondary_tags = false;
+                    }
+                });
+            });
+        self.refresh_catalog_caches();
+        let selected_count = self
+            .items
+            .iter()
+            .filter(|item| item.recognized && self.selected.contains(&item.path))
+            .count();
+        if selected_count > 0 {
+            egui::TopBottomPanel::bottom("selection-actions")
+                .frame(
+                    egui::Frame::default()
+                        .fill(FOOTER_BACKGROUND)
+                        .inner_margin(egui::Margin::symmetric(10.0, 7.0)),
+                )
+                .show(context, |ui| {
+                    ui.style_mut().visuals.override_text_color = Some(FOOTER_TEXT);
+                    footer_action_row(ui, |ui| {
+                        ui.label(format!("{selected_count} selecionados"));
+                        let actions_enabled = self.operation_receiver.is_none();
+                        if action_button(
+                            ui,
+                            "Ativar",
+                            actions_enabled && !self.selected_items(SourceState::Active).is_empty(),
+                            ACTION_BLUE,
+                            Color32::WHITE,
+                            ACTION_BLUE,
+                        )
+                        .clicked()
+                        {
+                            self.open_preview(SourceState::Active);
+                        }
+                        if action_button(
+                            ui,
+                            "Desativar",
+                            actions_enabled
+                                && !self.selected_items(SourceState::Disabled).is_empty(),
+                            ACTION_CORAL,
+                            Color32::WHITE,
+                            ACTION_CORAL,
+                        )
+                        .clicked()
+                        {
+                            self.open_preview(SourceState::Disabled);
+                        }
+                        if action_button(
+                            ui,
+                            "Mover para a categoria",
+                            actions_enabled,
+                            ACTION_SECONDARY,
+                            FOOTER_TEXT,
+                            MUTED_TEXT,
+                        )
+                        .clicked()
+                        {
+                            self.open_category_preview();
+                        }
+                        if action_button(
+                            ui,
+                            "Limpar seleção",
+                            true,
+                            ACTION_SECONDARY,
+                            FOOTER_TEXT,
+                            MUTED_TEXT,
+                        )
+                        .clicked()
+                        {
+                            self.selected.clear();
+                        }
+                    });
+                });
+        }
         let mut manual_tag_update: Option<(PathBuf, Option<Vec<String>>)> = None;
         if self.details_open {
             egui::SidePanel::right("mod-details")
@@ -3719,10 +3789,15 @@ impl eframe::App for ManagerApp {
                 .resizable(true)
                 .show(context, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new("Detalhes do mod").heading())
-                                .selectable(false),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new("Detalhes do mod").heading())
+                                    .selectable(false),
+                            );
+                            if ui.button("Fechar").clicked() {
+                                self.details_open = false;
+                            }
+                        });
                         ui.separator();
                         let selected_item = self.detail_path.as_ref().and_then(|path| {
                             self.items.iter().find(|item| &item.path == path).cloned()
@@ -3950,12 +4025,19 @@ impl eframe::App for ManagerApp {
                 self.show_folder_picker(ui);
                 return;
             }
-            if self.state_filter == "Duplicados" {
-                ui.colored_label(
-                    STATE_REVIEW,
-                    "Duplicados confirmados: a marca âmbar indica cópias idênticas. Use “Revisar cópias extras” para conferir a prévia; caixas marcadas são apenas seleção.",
-                );
-            }
+            let selected_visible = self
+                .visible_indices_cache
+                .iter()
+                .filter(|index| {
+                    let item = &self.items[**index];
+                    item.recognized && self.selected.contains(&item.path)
+                })
+                .count();
+            let (active_visible, disabled_visible) = self.visible_state_counts();
+            ui.label(format!(
+                "{} visíveis · {selected_visible} selecionados · {active_visible} ativos / {disabled_visible} desativados",
+                self.visible_indices_cache.len()
+            ));
             let duplicates = self.duplicate_paths_cache.clone();
             let visible = self.visible_indices_cache.clone();
             let column_widths = self.column_widths;
@@ -3966,16 +4048,40 @@ impl eframe::App for ManagerApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.horizontal(|ui| {
-                        ui.add_sized([22.0, 20.0], egui::Label::new(""));
+                        let selectable_visible: Vec<_> = visible
+                            .iter()
+                            .filter_map(|index| self.items.get(*index))
+                            .filter(|item| item.recognized)
+                            .collect();
+                        let mut checked = !selectable_visible.is_empty()
+                            && selectable_visible
+                                .iter()
+                                .all(|item| self.selected.contains(&item.path));
+                        let header_checkbox = ui.allocate_ui_with_layout(
+                            egui::vec2(26.0, 24.0),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| custom_checkbox(ui, &mut checked, !selectable_visible.is_empty()),
+                        );
+                        if header_checkbox.inner.clicked() {
+                            for item in selectable_visible {
+                                if checked {
+                                    self.selected.insert(item.path.clone());
+                                } else {
+                                    self.selected.remove(&item.path);
+                                }
+                            }
+                        }
+                        header_checkbox
+                            .response
+                            .on_hover_text("Selecionar ou desmarcar todos os mods visíveis.");
                         ui.add_sized([40.0, 20.0], egui::Label::new(""));
                         self.sort_header(ui, "Mod", SortColumn::Title, 0);
                         self.sort_header(ui, "Autor", SortColumn::Author, 1);
                         self.sort_header(ui, "Versão", SortColumn::Version, 2);
-                        self.sort_header(ui, "Categoria", SortColumn::Category, 3);
-                        self.sort_header(ui, "Subpasta", SortColumn::Subfolder, 4);
-                        self.sort_header(ui, "O que muda", SortColumn::WhatChanges, 5);
-                        self.sort_header(ui, "Estado", SortColumn::State, 6);
-                        self.sort_header(ui, "Tamanho", SortColumn::Size, 7);
+                        self.sort_header(ui, "Categoria · Subpasta", SortColumn::Category, 3);
+                        self.sort_header(ui, "O que muda", SortColumn::WhatChanges, 4);
+                        self.sort_header(ui, "Estado", SortColumn::State, 5);
+                        self.sort_header(ui, "Tamanho", SortColumn::Size, 6);
                     });
                 });
             if visible.is_empty() && self.scan_complete {
@@ -3985,7 +4091,7 @@ impl eframe::App for ManagerApp {
                 return;
             }
             let mut visible_thumbnail_paths = HashSet::new();
-            egui::ScrollArea::vertical().show_rows(ui, 54.0, visible.len(), |ui, row_range| {
+            egui::ScrollArea::vertical().show_rows(ui, 42.0, visible.len(), |ui, row_range| {
                 for row_index in row_range {
                     let item_index = visible[row_index];
                     let item = self.items[item_index].clone();
@@ -4002,7 +4108,7 @@ impl eframe::App for ManagerApp {
                     };
                     let available_width = ui.available_width();
                     let (row_rect, row_response) = ui.allocate_exact_size(
-                        egui::vec2(available_width, 54.0),
+                        egui::vec2(available_width, 42.0),
                         egui::Sense::click(),
                     );
                     ui.painter().rect_filled(row_rect, 0.0, fill);
@@ -4018,13 +4124,15 @@ impl eframe::App for ManagerApp {
                     }
                     let mut checkbox_rect = egui::Rect::NOTHING;
                     let mut preview_rect = egui::Rect::NOTHING;
+                    let mut state_rect = egui::Rect::NOTHING;
+                    let mut state_action = None;
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_rect), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.horizontal(|ui| {
-                            ui.set_min_height(54.0);
+                            ui.set_min_height(42.0);
                             let mut checked = is_selected;
                             let checkbox = ui.allocate_ui_with_layout(
-                                egui::vec2(22.0, 50.0),
+                                egui::vec2(26.0, 38.0),
                                 egui::Layout::centered_and_justified(
                                     egui::Direction::LeftToRight,
                                 ),
@@ -4039,8 +4147,8 @@ impl eframe::App for ManagerApp {
                                 }
                             }
                             self.load_thumbnail(context, &item);
-                            let (image_rect, _) = ui
-                                .allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                            let (image_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
                             preview_rect = image_rect;
                             if let Some(texture) = self.thumbnail_cache.get(&item.path) {
                                 ui.put(
@@ -4053,24 +4161,25 @@ impl eframe::App for ManagerApp {
                                 draw_placeholder(ui, image_rect);
                             }
                             ui.allocate_ui_with_layout(
-                                egui::vec2(column_widths[0], 50.0),
+                                egui::vec2(column_widths[0], 38.0),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.add_sized(
-                                        [column_widths[0], 26.0],
+                                        [column_widths[0], 21.0],
                                         egui::Label::new(
                                             RichText::new(truncate_text(&item.title, 30))
                                                 .strong()
+                                                .size(15.0)
                                                 .color(Color32::WHITE),
                                         )
                                         .truncate()
                                         .selectable(false),
                                     );
                                     ui.add_sized(
-                                        [170.0, 20.0],
+                                        [column_widths[0], 16.0],
                                         egui::Label::new(
                                             RichText::new(truncate_text(&item.name, 34))
-                                                .size(11.0)
+                                                .size(10.0)
                                                 .color(MUTED_TEXT),
                                         )
                                         .truncate()
@@ -4094,45 +4203,54 @@ impl eframe::App for ManagerApp {
                                 column_widths[2],
                                 item.version.as_deref().unwrap_or("—"),
                             );
-                            add_list_cell(ui, column_widths[3], &item.category);
-                            add_list_cell(ui, column_widths[4], subfolder_label(&item));
-                            add_what_changes_cell(ui, column_widths[5], &item.what_changes);
+                            let category_subfolder =
+                                format!("{} · {}", item.category, subfolder_label(&item));
+                            add_list_cell(ui, column_widths[3], &category_subfolder);
+                            add_what_changes_cell(ui, column_widths[4], &item.what_changes);
                             let (state_label, state_color) = match item.state {
                                 ModState::Active => ("Ativo", ACTION_GREEN),
                                 ModState::Disabled => ("Desativado", ACTION_SLATE),
                                 ModState::Ignored => ("Ignorado", STATE_IGNORED),
                             };
-                            let state_response = ui
-                                .allocate_ui_with_layout(
-                                    egui::vec2(column_widths[6], 50.0),
-                                    egui::Layout::centered_and_justified(
-                                        egui::Direction::LeftToRight,
-                                    ),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Button::new(
-                                                RichText::new(state_label)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(state_color)
-                                            .stroke(egui::Stroke::NONE)
-                                            .rounding(egui::Rounding::same(6.0))
-                                            .sense(egui::Sense::hover()),
-                                        )
-                                    },
+                            let state_response = ui.add_sized(
+                                [column_widths[5], 30.0],
+                                egui::Button::new(
+                                    RichText::new(state_label)
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::WHITE),
                                 )
-                                .inner;
+                                .fill(state_color)
+                                .stroke(egui::Stroke::NONE)
+                                .rounding(egui::Rounding::same(6.0))
+                                .sense(if item.recognized {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                }),
+                            );
+                            state_rect = state_response.rect;
+                            if state_response.clicked() {
+                                state_action = match item.state {
+                                    ModState::Active => Some(SourceState::Disabled),
+                                    ModState::Disabled => Some(SourceState::Active),
+                                    ModState::Ignored => None,
+                                };
+                            }
                             if duplicate {
                                 state_response.on_hover_text(
-                                    "Duplicado confirmado por nome, tamanho, hash e comparação dos bytes.",
+                                    "Cópia idêntica confirmada. Clique para abrir a prévia; nunca move diretamente.",
+                                );
+                            } else if item.recognized {
+                                state_response.on_hover_text(
+                                    "Clique para abrir a prévia da alteração de estado.",
                                 );
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_sized(
-                                        [column_widths[7], 50.0],
+                                        [column_widths[6], 38.0],
                                         egui::Label::new(format_size(item.size_bytes))
                                             .selectable(false),
                                     );
@@ -4140,9 +4258,15 @@ impl eframe::App for ManagerApp {
                             );
                         });
                     });
+                    if let Some(action) = state_action {
+                        self.open_item_preview(item.clone(), action);
+                    }
                     if row_response.clicked() {
                         if let Some(pointer) = context.pointer_interact_pos() {
-                            if !checkbox_rect.contains(pointer) && !preview_rect.contains(pointer) {
+                            if !checkbox_rect.contains(pointer)
+                                && !preview_rect.contains(pointer)
+                                && !state_rect.contains(pointer)
+                            {
                                 self.detail_path = Some(item.path.clone());
                                 self.details_open = true;
                             }
@@ -4160,24 +4284,81 @@ impl eframe::App for ManagerApp {
             self.detail_thumbnail_cache.retain(|path, _| {
                 detail_is_open && selected_detail.as_ref() == Some(path)
             });
+            egui::CollapsingHeader::new("Resumo por grupo")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (group, active, disabled) in self.visible_group_counts() {
+                                ui.label(format!("{group}: {active} ativos / {disabled} desativados"));
+                            }
+                        });
+                    });
+                });
         });
         if let Some(preview) = &mut self.preview {
-            let mut open = true;
             let mut confirm = false;
             let mut close_requested = false;
-            egui::Window::new(format!("Prévia - {}", action_label(preview.action)))
-                .open(&mut open)
+            let operation_active = self.operation_receiver.is_some();
+            if !operation_active && context.input(|input| input.key_pressed(egui::Key::Escape)) {
+                close_requested = true;
+            }
+            let screen_rect = context.screen_rect();
+            egui::Area::new(egui::Id::new("movement-preview-backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen_rect.min)
+                .interactable(true)
+                .show(context, |ui| {
+                    ui.set_min_size(screen_rect.size());
+                    let backdrop_rect =
+                        egui::Rect::from_min_size(screen_rect.min, screen_rect.size());
+                    ui.painter()
+                        .rect_filled(backdrop_rect, 0.0, Color32::from_black_alpha(180));
+                    ui.interact(
+                        backdrop_rect,
+                        egui::Id::new("movement-preview-blocker"),
+                        egui::Sense::click(),
+                    );
+                });
+            egui::Window::new("Prévia da movimentação")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(true)
                 .default_width(850.0)
                 .show(context, |ui| {
-                    ui.colored_label(
-                        STATE_REVIEW,
+                    ui.set_min_width(760.0);
+                    ui.heading(&preview.title);
+                    let moving_count = preview.plans.iter().filter(|plan| !plan.same_path).count();
+                    let total_bytes: u64 = preview
+                        .plans
+                        .iter()
+                        .filter(|plan| !plan.same_path)
+                        .map(|plan| plan.item.size_bytes)
+                        .sum();
+                    ui.label(format!(
+                        "{moving_count} item(ns) · tamanho total {}",
+                        format_size(total_bytes)
+                    ));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.")
+                                .color(STATE_REVIEW),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
                         "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
                     );
                     if let Some(summary) = &self.operation_summary {
                         ui.separator();
-                        ui.label(summary);
+                        let is_error = ["erro", "falha", "bloqueado", "conflito"]
+                            .iter()
+                            .any(|needle| summary.to_lowercase().contains(needle));
+                        ui.colored_label(
+                            if is_error { STATE_IGNORED } else { ACTION_GREEN },
+                            summary,
+                        );
                     }
                     if let Some(progress) = &self.operation_progress {
                         let phase = match progress.phase {
@@ -4204,19 +4385,12 @@ impl eframe::App for ManagerApp {
                         }
                     }
                     if self.args.what_if {
-                        ui.label(
-                            "WhatIf: confira origem, destino e conflitos. Nenhum arquivo sera alterado.",
-                        );
-                    } else if preview.plans.iter().any(|plan| plan.conflict) {
                         ui.colored_label(
                             STATE_REVIEW,
-                            "Ha conflitos na previa; nenhuma movimentacao sera feita.",
+                            "WhatIf: nenhuma pasta ou arquivo será alterado.",
                         );
-                    } else {
-                        ui.label(format!(
-                            "Revise a previa. Para mover os {} arquivo(s), digite exatamente SIM.",
-                            preview.plans.iter().filter(|plan| !plan.same_path).count()
-                        ));
+                    } else if preview.plans.iter().any(|plan| plan.conflict) {
+                        ui.colored_label(STATE_IGNORED, "Há conflitos; o lote está bloqueado e nada será movido.");
                     }
                     if !preview.dependency_warnings.is_empty() {
                         ui.separator();
@@ -4241,34 +4415,62 @@ impl eframe::App for ManagerApp {
                         );
                     }
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                        egui::Grid::new("preview-grid")
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for heading in [
-                                    "Arquivo",
-                                    "Estado atual",
-                                    "Origem",
-                                    "Destino",
-                                    "Resultado",
-                                ] {
-                                    ui.strong(heading);
-                                }
-                                ui.end_row();
-                                for plan in &preview.plans {
-                                    ui.label(&plan.item.name);
-                                    ui.label(plan.item.state.label());
-                                    ui.label(plan.item.path.display().to_string());
-                                    ui.label(plan.destination.display().to_string());
-                                    ui.label(&plan.status);
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                    if self.args.what_if {
-                        if ui.button("Fechar").clicked() {
-                            close_requested = true;
+                        for plan in &preview.plans {
+                            egui::Frame::default()
+                                .fill(if plan.conflict {
+                                    Color32::from_rgb(74, 35, 40)
+                                } else {
+                                    TABLE_ROW_ODD
+                                })
+                                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(&plan.item.name).strong())
+                                            .on_hover_text(plan.item.path.display().to_string());
+                                        ui.label(plan.item.state.label());
+                                        ui.label("Origem");
+                                        let source_relative = self
+                                            .active_directory
+                                            .as_deref()
+                                            .map(|mods| path_relative_to_mods(&plan.item.path, mods))
+                                            .unwrap_or_else(|| plan.item.path.display().to_string());
+                                        ui.label(source_relative)
+                                            .on_hover_text(plan.item.path.display().to_string());
+                                        ui.label("→");
+                                        ui.label("Destino");
+                                        let destination_relative = self
+                                            .active_directory
+                                            .as_deref()
+                                            .map(|mods| path_relative_to_mods(&plan.destination, mods))
+                                            .unwrap_or_else(|| plan.destination.display().to_string());
+                                        ui.label(destination_relative)
+                                            .on_hover_text(plan.destination.display().to_string());
+                                        let status_color = if plan.conflict
+                                            || plan.status.to_lowercase().contains("erro")
+                                        {
+                                            STATE_IGNORED
+                                        } else if plan.same_path {
+                                            MUTED_TEXT
+                                        } else {
+                                            ACTION_GREEN
+                                        };
+                                        ui.colored_label(status_color, &plan.status);
+                                    });
+                                });
                         }
-                    } else if self.operation_receiver.is_some() {
+                    });
+                    if preview.confirmation_required && !self.args.what_if && !operation_active {
+                        ui.horizontal(|ui| {
+                            ui.label("Digite SIM para confirmar:");
+                            ui.add_sized(
+                                [90.0, 26.0],
+                                egui::TextEdit::singleline(&mut preview.confirmation)
+                                    .hint_text("SIM")
+                                    .char_limit(3),
+                            );
+                        });
+                    }
+                    if operation_active {
                         ui.horizontal(|ui| {
                             ui.label("Operação em andamento. A cópia cancelável para entre blocos de 1 MiB; renomeações atômicas terminam antes do cancelamento do próximo arquivo.");
                             if ui.button("Cancelar após arquivo atual").clicked() {
@@ -4277,45 +4479,43 @@ impl eframe::App for ManagerApp {
                                 }
                             }
                         });
-                    } else if self.operation_summary.is_some() {
-                        if ui.button("Fechar").clicked() {
-                            close_requested = true;
-                        }
-                    } else if !preview.plans.iter().any(|plan| plan.conflict) {
+                    } else {
+                        ui.separator();
                         ui.horizontal(|ui| {
-                            ui.label("Confirmação");
-                            ui.add_sized(
-                                [90.0, 26.0],
-                                egui::TextEdit::singleline(&mut preview.confirmation)
-                                    .hint_text("SIM")
-                                    .char_limit(3),
-                            );
+                            let has_conflicts = preview.plans.iter().any(|plan| plan.conflict);
+                            let dependencies_confirmed = preview.dependency_warnings.is_empty()
+                                || preview.dependency_confirmed;
+                            let confirmation_entered = !preview.confirmation_required
+                                || self.args.what_if
+                                || preview.confirmation == "SIM";
                             if ui
                                 .add_enabled(
-                                    preview.confirmation == "SIM"
-                                        && (preview.dependency_warnings.is_empty()
-                                            || preview.dependency_confirmed)
-                                        && self.operation_receiver.is_none(),
-                                    egui::Button::new("Confirmar"),
+                                    !has_conflicts
+                                        && dependencies_confirmed
+                                        && confirmation_entered,
+                                    egui::Button::new(if self.operation_summary.is_some() {
+                                        "Fechar"
+                                    } else {
+                                        "Confirmar"
+                                    }),
                                 )
                                 .clicked()
                             {
-                                confirm = true;
+                                if self.args.what_if || self.operation_summary.is_some() {
+                                    close_requested = true;
+                                } else {
+                                    confirm = true;
+                                }
                             }
                             if ui.button("Cancelar").clicked() {
                                 close_requested = true;
                             }
                         });
-                    } else if ui.button("Fechar").clicked() {
-                        close_requested = true;
                     }
                 });
-            if self.operation_receiver.is_some() {
-                open = true;
-            }
             if confirm {
                 self.execute_preview();
-            } else if (!open || close_requested) && self.operation_receiver.is_none() {
+            } else if close_requested && self.operation_receiver.is_none() {
                 self.preview = None;
             }
         }
@@ -4512,19 +4712,6 @@ fn normalize_dependency_match(value: &str) -> String {
         .join(" ")
 }
 
-fn truncate_path(path: &Path, max_chars: usize) -> String {
-    let text = path.display().to_string();
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let tail: String = text
-        .chars()
-        .rev()
-        .take(max_chars.saturating_sub(3))
-        .collect();
-    format!("...{}", tail.chars().rev().collect::<String>())
-}
-
 fn truncate_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -4542,6 +4729,37 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn typed_confirmation_threshold_matches_batch_rules() {
+        assert!(!typed_confirmation_required(1, false, false));
+        assert!(!typed_confirmation_required(9, false, false));
+        assert!(typed_confirmation_required(10, false, false));
+        assert!(typed_confirmation_required(1, true, false));
+        assert!(typed_confirmation_required(1, false, true));
+    }
+
+    #[test]
+    fn preview_paths_are_relative_to_mods_including_disabled_sibling() {
+        let root = temp_dir();
+        let mods = root.join("mods");
+        let active = mods.join("Vehicles").join("car.zip");
+        let disabled = root.join("mods-desativados").join("car.zip");
+
+        assert_eq!(
+            path_relative_to_mods(&active, &mods),
+            format!("Vehicles{}car.zip", std::path::MAIN_SEPARATOR)
+        );
+        assert_eq!(
+            path_relative_to_mods(&disabled, &mods),
+            format!(
+                "..{}mods-desativados{}car.zip",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn footer_actions_remain_bounded_and_scroll_horizontally_at_minimum_width() {
