@@ -45,7 +45,7 @@ const PLACEHOLDER_BACKGROUND: Color32 = Color32::from_rgb(226, 232, 240);
 const MAX_THUMBNAIL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SCAN_EVENTS_PER_FRAME: usize = 32;
-const WHAT_CHANGES_CACHE_VERSION: u64 = 3;
+const WHAT_CHANGES_CACHE_VERSION: u64 = 4;
 
 fn apply_dark_theme(context: &egui::Context) {
     let mut visuals = egui::Visuals::dark();

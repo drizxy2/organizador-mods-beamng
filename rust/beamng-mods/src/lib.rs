@@ -36,9 +36,9 @@ const MAX_CLASSIFICATION_PATHS: usize = 256;
 pub const WHAT_CHANGES_TAGS: [&str; 8] = [
     "Mapa",
     "Veículo",
+    "Gráfico",
     "Mecânica",
     "UI",
-    "Gráfico",
     "Som",
     "Biblioteca",
     "Outros",
@@ -1038,7 +1038,6 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
         .iter()
         .filter(|folder| {
             !is_base_vehicle_folder(folder)
-                && !folder.contains("trailer")
                 && paths.iter().any(|path| {
                     path.starts_with(&format!("vehicles/{folder}/"))
                         && (path.ends_with(".jbeam")
@@ -2099,7 +2098,7 @@ mod tests {
         )
         .expect("metadata zip");
         let metadata_item = inspect_mod(&metadata_archive).expect("inspect metadata");
-        assert_eq!(metadata_item.what_changes, ["UI", "Gráfico"]);
+        assert_eq!(metadata_item.what_changes, ["Gráfico", "UI"]);
         assert_eq!(metadata_item.dependencies, ["SharedLib"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
@@ -2232,6 +2231,86 @@ mod tests {
         let item = inspect_mod(&archive).expect("inspect combined");
         assert_eq!(item.what_changes, ["Mapa", "Veículo", "UI"]);
         assert_eq!(item.what_changes.len(), 3);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn regression_labels_follow_archive_evidence_and_graphics_precede_mechanics() {
+        let root = temp_dir();
+        let cases = [
+            (
+                "cleartrailer.zip",
+                vec![
+                    (
+                        "vehicles/cleartrailer/main.dae",
+                        b"synthetic vehicle".as_slice(),
+                    ),
+                    (
+                        "vehicles/cleartrailer/main.jbeam",
+                        b"synthetic vehicle".as_slice(),
+                    ),
+                ],
+                "Veículo",
+            ),
+            (
+                "volumetric_smoke.zip",
+                vec![(
+                    "art/postfx/volumetric_smoke.json",
+                    b"synthetic graphics".as_slice(),
+                )],
+                "Gráfico",
+            ),
+            (
+                "roadwave.zip",
+                vec![(
+                    "ui/modules/apps/roadwave/app.js",
+                    b"synthetic UI".as_slice(),
+                )],
+                "UI",
+            ),
+            (
+                "tow_jobs.zip",
+                vec![(
+                    "gameplay/missions/tow_jobs/mission.json",
+                    b"synthetic gameplay".as_slice(),
+                )],
+                "Mecânica",
+            ),
+            (
+                "KickerRacingTires.zip",
+                vec![(
+                    "art/vehicles/kicker_racing_tires/materials.json",
+                    b"synthetic graphics".as_slice(),
+                )],
+                "Gráfico",
+            ),
+        ];
+        for (filename, entries, expected) in cases {
+            let archive = root.join(filename);
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(path, bytes)| (*path, *bytes))
+                .collect();
+            create_zip(&archive, &entries).expect("synthetic regression ZIP");
+            let item = inspect_mod(&archive).expect("inspect regression ZIP");
+            assert_eq!(
+                item.what_changes.first().map(String::as_str),
+                Some(expected),
+                "{filename}"
+            );
+        }
+
+        let combined = root.join("graphics-and-mechanics.zip");
+        create_zip(
+            &combined,
+            &[
+                ("postfx/volumetric_smoke.json", b"synthetic graphics"),
+                ("gameplay/tow_jobs/mission.json", b"synthetic gameplay"),
+            ],
+        )
+        .expect("combined evidence ZIP");
+        let item = inspect_mod(&combined).expect("inspect combined evidence");
+        assert_eq!(item.what_changes, ["Gráfico", "Mecânica"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -2411,8 +2490,8 @@ mod tests {
             duplicate_groups(&[first_item.clone(), second_item.clone()]),
             vec![vec![first, second]]
         );
-        assert_eq!(first_item.what_changes, ["UI", "Gráfico"]);
-        assert_eq!(second_item.what_changes, ["UI", "Gráfico"]);
+        assert_eq!(first_item.what_changes, ["Gráfico", "UI"]);
+        assert_eq!(second_item.what_changes, ["Gráfico", "UI"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
