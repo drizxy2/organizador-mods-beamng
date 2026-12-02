@@ -1794,37 +1794,343 @@ pub fn find_conflicts(items: &[ModItem], target: SourceState) -> HashSet<PathBuf
 }
 
 pub fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
+    move_without_overwrite_with_progress(source, destination, |_| {})
+}
+
+fn move_without_overwrite_with_progress(
+    source: &Path,
+    destination: &Path,
+    mut report_bytes: impl FnMut(u64),
+) -> Result<(), String> {
+    let mut never_cancel = || false;
+    let mut no_fault = || Ok(());
+    move_without_overwrite_with_hooks(
+        source,
+        destination,
+        &mut report_bytes,
+        None,
+        &mut never_cancel,
+        &mut no_fault,
+    )
+    .map_err(MoveFailure::message)
+}
+
+#[derive(Debug)]
+enum MoveFailure {
+    Cancelled,
+    Failed(String),
+}
+
+impl MoveFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Cancelled => "Operacao cancelada durante a copia.".to_owned(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+fn move_without_overwrite_with_hooks(
+    source: &Path,
+    destination: &Path,
+    report_bytes: &mut impl FnMut(u64),
+    mut journal: Option<(&mut JournalOperation, &Path)>,
+    is_cancelled: &mut impl FnMut() -> bool,
+    after_promotion: &mut impl FnMut() -> std::io::Result<()>,
+) -> Result<(), MoveFailure> {
+    let parent = destination.parent().ok_or_else(|| {
+        MoveFailure::Failed("O destino nao possui uma pasta pai valida.".to_owned())
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| MoveFailure::Failed(error.to_string()))?;
+    match move_same_volume_no_replace(source, destination) {
+        Ok(()) => {
+            if let Some((operation, journal_directory)) = journal.as_mut() {
+                operation
+                    .set_item_state(source, destination, "Completed", None)
+                    .map_err(MoveFailure::Failed)?;
+                persist_journal_operation(journal_directory, operation)
+                    .map_err(MoveFailure::Failed)?;
+            }
+            return Ok(());
+        }
+        Err(error) if !is_cross_device_error(&error) => {
+            return Err(MoveFailure::Failed(move_error(error)))
+        }
+        Err(_) => {}
+    }
+
+    copy_to_staging_with_hooks(
+        source,
+        destination,
+        report_bytes,
+        journal,
+        is_cancelled,
+        after_promotion,
+    )
+}
+
+#[cfg(test)]
+fn copy_to_staging_with_hook(
+    source: &Path,
+    destination: &Path,
+    report_bytes: &mut impl FnMut(u64),
+    journal: Option<(&mut JournalOperation, &Path)>,
+) -> Result<(), String> {
+    let mut never_cancel = || false;
+    let mut no_fault = || Ok(());
+    copy_to_staging_with_hooks(
+        source,
+        destination,
+        report_bytes,
+        journal,
+        &mut never_cancel,
+        &mut no_fault,
+    )
+    .map_err(MoveFailure::message)
+}
+
+fn copy_to_staging_with_hooks(
+    source: &Path,
+    destination: &Path,
+    report_bytes: &mut impl FnMut(u64),
+    mut journal: Option<(&mut JournalOperation, &Path)>,
+    is_cancelled: &mut impl FnMut() -> bool,
+    after_promotion: &mut impl FnMut() -> std::io::Result<()>,
+) -> Result<(), MoveFailure> {
+    let parent = destination.parent().ok_or_else(|| {
+        MoveFailure::Failed("O destino nao possui uma pasta pai valida.".to_owned())
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| MoveFailure::Failed(error.to_string()))?;
+    let ownership_id = journal
+        .as_ref()
+        .map(|(operation, _)| operation.operation_id.clone())
+        .unwrap_or_else(|| "unjournaled".to_owned());
+    let (temporary_path, output_file) =
+        create_staging_file_for_operation(destination, &ownership_id, |path| {
+            if let Some((operation, journal_directory)) = journal.as_mut() {
+                operation.set_item_state(
+                    source,
+                    destination,
+                    "TemporaryPartial",
+                    Some(path.to_path_buf()),
+                )?;
+                persist_journal_operation(journal_directory, operation)?;
+            }
+            Ok(())
+        })
+        .map_err(MoveFailure::Failed)?;
+    let mut output = Some(output_file);
+    let copied = (|| {
+        let mut input = File::open(source)?;
+        let source_size = input.metadata()?.len();
+        let mut copied = 0_u64;
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            if is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "CANCELLED_DURING_STAGED_COPY",
+                ));
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output
+                .as_mut()
+                .ok_or_else(|| {
+                    std::io::Error::other("O arquivo temporario foi fechado antes da copia.")
+                })?
+                .write_all(&buffer[..count])?;
+            copied += count as u64;
+            report_bytes(copied);
+        }
+        output
+            .take()
+            .ok_or_else(|| {
+                std::io::Error::other("O arquivo temporario foi fechado antes da sincronizacao.")
+            })?
+            .sync_all()?;
+        if copied != source_size
+            || std::fs::metadata(&temporary_path)?.len() != source_size
+            || !inspect_archive(&temporary_path)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+                .0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "A copia temporaria nao corresponde a um ZIP reconhecido do mesmo tamanho.",
+            ));
+        }
+        if let Some((operation, journal_directory)) = journal.as_mut() {
+            operation
+                .set_item_state(
+                    source,
+                    destination,
+                    "TemporaryComplete",
+                    Some(temporary_path.clone()),
+                )
+                .map_err(std::io::Error::other)?;
+            persist_journal_operation(journal_directory, operation)
+                .map_err(std::io::Error::other)?;
+        }
+        promote_staging_file(&temporary_path, destination)?;
+        if let Some((operation, journal_directory)) = journal.as_mut() {
+            operation
+                .set_item_state(source, destination, "PromotedSourceRemains", None)
+                .map_err(std::io::Error::other)?;
+            persist_journal_operation(journal_directory, operation)
+                .map_err(std::io::Error::other)?;
+        }
+        after_promotion()?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(&temporary_path)?;
+        std::fs::remove_file(source).map_err(|error| {
+            std::io::Error::other(format!(
+                "O destino foi promovido em {}, mas a origem permaneceu em {}: {error}",
+                destination.display(),
+                source.display()
+            ))
+        })?;
+        if let Some((operation, journal_directory)) = journal.as_mut() {
+            operation
+                .set_item_state(source, destination, "Completed", None)
+                .map_err(std::io::Error::other)?;
+            persist_journal_operation(journal_directory, operation)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok::<(), std::io::Error>(())
+    })();
+
+    drop(output);
+    if let Err(error) = copied {
+        let cancelled = error.kind() == std::io::ErrorKind::Interrupted
+            && error.to_string() == "CANCELLED_DURING_STAGED_COPY";
+        let cleanup = std::fs::remove_file(&temporary_path);
+        let cleanup_error = match cleanup {
+            Ok(()) => None,
+            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(cleanup_error) => Some(cleanup_error),
+        };
+        if cancelled && cleanup_error.is_none() {
+            if let Some((operation, journal_directory)) = journal.as_mut() {
+                operation
+                    .set_item_state(source, destination, "Cancelled", None)
+                    .map_err(MoveFailure::Failed)?;
+                persist_journal_operation(journal_directory, operation)
+                    .map_err(MoveFailure::Failed)?;
+            }
+            return Err(MoveFailure::Cancelled);
+        }
+        let message = if let Some(cleanup_error) = cleanup_error {
+            format!(
+                "{}; temporario criado pelo aplicativo permanece em {}: {}",
+                error,
+                temporary_path.display(),
+                cleanup_error
+            )
+        } else {
+            error.to_string()
+        };
+        return Err(MoveFailure::Failed(message));
+    }
+    Ok(())
+}
+
+static STAGING_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn create_staging_file_for_operation(
+    destination: &Path,
+    ownership_id: &str,
+    mut before_create: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(PathBuf, File), String> {
     let parent = destination
         .parent()
         .ok_or_else(|| "O destino nao possui uma pasta pai valida.".to_owned())?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let mut input = File::open(source).map_err(|error| error.to_string())?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                "O destino ja existe; para evitar sobrescrita, o arquivo foi ignorado.".to_owned()
-            } else {
-                error.to_string()
-            }
-        })?;
-    let copy_result = std::io::copy(&mut input, &mut output)
-        .and_then(|_| output.sync_all())
-        .map_err(|error| error.to_string());
-    if let Err(error) = copy_result {
-        drop(output);
-        std::fs::remove_file(destination)
-            .map_err(|cleanup| format!("{error}; falha ao limpar destino parcial: {cleanup}"))?;
-        return Err(error);
+    let name = destination
+        .file_name()
+        .ok_or_else(|| "O destino nao possui um nome de arquivo valido.".to_owned())?
+        .to_string_lossy();
+    for _ in 0..100 {
+        let id = STAGING_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".{name}.beamng-mods-{}-{ownership_id}-{id}.part",
+            std::process::id()
+        ));
+        before_create(&path)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
     }
-    drop(output);
-    std::fs::remove_file(source).map_err(|error| {
-        format!(
-            "O destino foi copiado sem sobrescrita, mas nao foi possivel remover a origem: {error}"
-        )
-    })
+    Err("Nao foi possivel criar um arquivo temporario exclusivo.".to_owned())
+}
+
+fn move_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        "O destino ja existe; para evitar sobrescrita, o arquivo foi ignorado.".to_owned()
+    } else {
+        error.to_string()
+    }
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(17)
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(18)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn move_same_volume_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+    }
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_same_volume_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, destination)?;
+    std::fs::remove_file(source)
+}
+
+#[cfg(windows)]
+fn promote_staging_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    move_same_volume_no_replace(temporary, destination)
+}
+
+#[cfg(not(windows))]
+fn promote_staging_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(temporary, destination)
 }
 
 pub fn move_recognized_mod(source: &Path, destination: &Path) -> Result<(), String> {
@@ -1856,15 +2162,459 @@ pub fn ensure_game_not_running(
 pub fn execute_moves(
     moves: &[(PathBuf, PathBuf)],
     what_if: bool,
-    is_running: impl FnOnce() -> Result<bool, String>,
+    is_running: impl FnMut() -> Result<bool, String>,
 ) -> Result<(), String> {
-    if what_if {
-        return Ok(());
+    let result = execute_moves_with_progress(moves, what_if, is_running, || false, |_| {})?;
+    if let Some(error) = result.items.iter().find_map(|item| match &item.outcome {
+        MoveOutcome::Failed(error) => Some(error.clone()),
+        _ => None,
+    }) {
+        return Err(error);
     }
-    ensure_game_not_running(is_running)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MovePhase {
+    Validating,
+    Moving,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveProgress {
+    pub phase: MovePhase,
+    pub completed_files: usize,
+    pub total_files: usize,
+    pub current_source: Option<PathBuf>,
+    pub current_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MoveOutcome {
+    Moved,
+    Failed(String),
+    Cancelled,
+    NotAttempted,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveItemResult {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub outcome: MoveOutcome,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveBatchResult {
+    pub items: Vec<MoveItemResult>,
+    pub cancelled: bool,
+}
+
+static JOURNAL_OPERATION_ID: AtomicU64 = AtomicU64::new(0);
+static JOURNAL_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct JournalItem {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub temporary: Option<PathBuf>,
+    pub state: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct JournalOperation {
+    pub operation_id: String,
+    pub items: Vec<JournalItem>,
+}
+
+impl JournalOperation {
+    fn new(operation_id: String, moves: &[(PathBuf, PathBuf)]) -> Self {
+        Self {
+            operation_id,
+            items: moves
+                .iter()
+                .map(|(source, destination)| JournalItem {
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    temporary: None,
+                    state: "BeforeMovement".to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    fn set_item_state(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        state: &str,
+        temporary: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let item = self
+            .items
+            .iter_mut()
+            .find(|item| item.source == source && item.destination == destination)
+            .ok_or_else(|| "Item do journal nao corresponde a operacao.".to_owned())?;
+        item.state = state.to_owned();
+        item.temporary = temporary;
+        Ok(())
+    }
+
+    fn set_moving(&mut self, source: &Path, destination: &Path) -> Result<(), String> {
+        self.set_item_state(source, destination, "Moving", None)
+    }
+
+    fn set_failed(&mut self, source: &Path, destination: &Path, state: &str) -> Result<(), String> {
+        self.set_item_state(source, destination, state, None)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JournalInspectionItem {
+    pub source: PathBuf,
+    pub source_status: PathPresence,
+    pub destination: PathBuf,
+    pub destination_status: PathPresence,
+    pub temporary: Option<PathBuf>,
+    pub temporary_status: Option<PathPresence>,
+    pub state: String,
+    pub report: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathPresence {
+    Present,
+    Missing,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct JournalInspection {
+    pub operation_id: String,
+    pub items: Vec<JournalInspectionItem>,
+    pub incomplete: bool,
+}
+
+pub fn default_journal_directory() -> Option<PathBuf> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return Some(
+            PathBuf::from(local_app_data)
+                .join("BeamNG-Mod-Manager")
+                .join("journal"),
+        );
+    }
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(
+            PathBuf::from(config_home)
+                .join("beamng-mod-manager")
+                .join("journal"),
+        );
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("beamng-mod-manager")
+            .join("journal")
+    })
+}
+
+fn new_operation_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let sequence = JOURNAL_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{now}-{}-{sequence}", std::process::id())
+}
+
+fn journal_operation_json(operation: &JournalOperation) -> Value {
+    let items = operation
+        .items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "source": item.source.to_string_lossy(),
+                "destination": item.destination.to_string_lossy(),
+                "temporary": item.temporary.as_ref().map(|path| path.to_string_lossy()),
+                "state": item.state,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "version": 1,
+        "operation_id": operation.operation_id,
+        "items": items,
+    })
+}
+
+fn atomic_replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(source, destination)
+    }
+}
+
+pub fn persist_journal_operation(
+    journal_directory: &Path,
+    operation: &JournalOperation,
+) -> Result<(), String> {
+    std::fs::create_dir_all(journal_directory).map_err(|error| {
+        format!(
+            "Nao foi possivel criar o diretorio do journal em '{}': {error}",
+            journal_directory.display()
+        )
+    })?;
+    let final_path = journal_directory.join(format!("operation-{}.json", operation.operation_id));
+    let temporary_id = JOURNAL_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary_path = journal_directory.join(format!(
+        "operation-{}.json.tmp-{}-{temporary_id}",
+        operation.operation_id,
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .map_err(|error| format!("Nao foi possivel criar o journal temporario: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(&journal_operation_json(operation))
+        .map_err(|error| format!("Nao foi possivel serializar o journal: {error}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Nao foi possivel persistir o journal: {error}"))?;
+    drop(file);
+    atomic_replace_file(&temporary_path, &final_path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary_path);
+        format!("Nao foi possivel finalizar o journal atomicamente: {error}")
+    })
+}
+
+fn path_from_json(value: &Value, key: &str) -> Option<PathBuf> {
+    value.get(key).and_then(Value::as_str).map(PathBuf::from)
+}
+
+fn inspect_path_presence(path: &Path) -> PathPresence {
+    match path.try_exists() {
+        Ok(true) => PathPresence::Present,
+        Ok(false) => PathPresence::Missing,
+        Err(error) => PathPresence::Unavailable(error.to_string()),
+    }
+}
+
+fn describe_path_presence(presence: &PathPresence) -> String {
+    match presence {
+        PathPresence::Present => "presente".to_owned(),
+        PathPresence::Missing => "ausente".to_owned(),
+        PathPresence::Unavailable(error) => format!("indisponível: {error}"),
+    }
+}
+
+fn temporary_is_app_owned(operation_id: &str, temporary: &Path) -> bool {
+    let Some(name) = temporary.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.contains(".beamng-mods-") && name.contains(operation_id) && name.ends_with(".part")
+}
+
+pub fn inspect_journals(journal_directory: &Path) -> Result<Vec<JournalInspection>, String> {
+    if !journal_directory.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(journal_directory).map_err(|error| {
+        format!(
+            "Nao foi possivel inspecionar o journal em '{}': {error}",
+            journal_directory.display()
+        )
+    })?;
+    let mut inspections = Vec::new();
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("operation-") && name.ends_with(".json"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        let contents = std::fs::read(&path).map_err(|error| {
+            format!(
+                "Nao foi possivel ler o journal '{}': {error}",
+                path.display()
+            )
+        })?;
+        let value: Value = serde_json::from_slice(&contents)
+            .map_err(|error| format!("Journal invalido '{}': {error}", path.display()))?;
+        let operation_id = value
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut incomplete = false;
+        let mut items = Vec::new();
+        if let Some(values) = value.get("items").and_then(Value::as_array) {
+            for item in values {
+                let source = path_from_json(item, "source").unwrap_or_default();
+                let destination = path_from_json(item, "destination").unwrap_or_default();
+                let temporary = path_from_json(item, "temporary");
+                let state = item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Desconhecido")
+                    .to_owned();
+                let source_status = inspect_path_presence(&source);
+                let destination_status = inspect_path_presence(&destination);
+                let temporary_status = temporary.as_ref().map(|path| inspect_path_presence(path));
+                let owned_temporary = temporary
+                    .as_ref()
+                    .is_some_and(|path| temporary_is_app_owned(&operation_id, path));
+                let report = match state.as_str() {
+                    "Completed" => {
+                        "Operacao registrada como concluida; nenhuma limpeza necessaria.".to_owned()
+                    }
+                    "PromotedSourceRemains" => {
+                        incomplete = true;
+                        "Promocao registrada, mas a origem pode permanecer: nenhuma copia sera apagada."
+                            .to_owned()
+                    }
+                    "TemporaryPartial" | "TemporaryComplete" => {
+                        incomplete = true;
+                        match (owned_temporary, temporary_status.as_ref()) {
+                            (true, Some(PathPresence::Present)) => format!(
+                                "Temporario proprio identificado; origem={}, destino={}. Nenhuma limpeza foi executada.",
+                                describe_path_presence(&source_status),
+                                describe_path_presence(&destination_status)
+                            ),
+                            (true, Some(PathPresence::Missing)) => {
+                                "Temporario proprio registrado, mas ausente; origem/destino precisam ser conferidos manualmente.".to_owned()
+                            }
+                            (true, Some(PathPresence::Unavailable(error))) => format!(
+                                "Temporario proprio registrado, mas nao pode ser verificado: {error}. Nenhuma limpeza foi executada."
+                            ),
+                            _ => "O caminho temporario nao tem identidade propria verificavel; nenhuma limpeza foi executada.".to_owned(),
+                        }
+                    }
+                    "BeforeMovement" | "Moving" => {
+                        incomplete = true;
+                        "Operacao incompleta; nenhum movimento sera executado automaticamente."
+                            .to_owned()
+                    }
+                    "Failed" => {
+                        incomplete = true;
+                        "Falha registrada; nenhuma recuperacao automatica sera feita.".to_owned()
+                    }
+                    "Cancelled" | "BlockedGameRunning" | "NotAttempted" => {
+                        incomplete = true;
+                        "Operacao interrompida antes da conclusao deste item; nenhuma recuperacao automatica sera executada."
+                            .to_owned()
+                    }
+                    _ => "Estado desconhecido; inspecao somente leitura.".to_owned(),
+                };
+                items.push(JournalInspectionItem {
+                    source,
+                    source_status,
+                    destination,
+                    destination_status,
+                    temporary,
+                    temporary_status,
+                    state,
+                    report,
+                });
+            }
+        }
+        if items.is_empty() {
+            incomplete = true;
+        }
+        if !operation_id.is_empty() {
+            inspections.push(JournalInspection {
+                operation_id,
+                items,
+                incomplete,
+            });
+        }
+    }
+    Ok(inspections)
+}
+
+pub fn execute_moves_with_progress(
+    moves: &[(PathBuf, PathBuf)],
+    what_if: bool,
+    is_running: impl FnMut() -> Result<bool, String>,
+    is_cancelled: impl Fn() -> bool,
+    report_progress: impl FnMut(MoveProgress),
+) -> Result<MoveBatchResult, String> {
+    execute_moves_with_progress_and_journal(
+        moves,
+        what_if,
+        is_running,
+        is_cancelled,
+        report_progress,
+        None,
+    )
+}
+
+pub fn execute_moves_with_progress_and_journal(
+    moves: &[(PathBuf, PathBuf)],
+    what_if: bool,
+    mut is_running: impl FnMut() -> Result<bool, String>,
+    mut is_cancelled: impl Fn() -> bool,
+    mut report_progress: impl FnMut(MoveProgress),
+    journal_directory: Option<&Path>,
+) -> Result<MoveBatchResult, String> {
+    if what_if {
+        return Ok(MoveBatchResult {
+            items: Vec::new(),
+            cancelled: false,
+        });
+    }
+    ensure_game_not_running(&mut is_running)?;
 
     let mut destinations = HashSet::new();
-    for (source, destination) in moves {
+    let mut sizes = Vec::with_capacity(moves.len());
+    for (index, (source, destination)) in moves.iter().enumerate() {
+        report_progress(MoveProgress {
+            phase: MovePhase::Validating,
+            completed_files: index,
+            total_files: moves.len(),
+            current_source: Some(source.clone()),
+            current_bytes: 0,
+            total_bytes: std::fs::metadata(source)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
+        });
         if !source
             .extension()
             .and_then(|extension| extension.to_str())
@@ -1888,12 +2638,163 @@ pub fn execute_moves(
                 destination.display()
             ));
         }
+        sizes.push(
+            std::fs::metadata(source)
+                .map_err(|error| error.to_string())?
+                .len(),
+        );
     }
 
-    for (source, destination) in moves {
-        move_without_overwrite(source, destination)?;
+    let mut journal_operation = if let Some(directory) = journal_directory {
+        let operation = JournalOperation::new(new_operation_id(), moves);
+        persist_journal_operation(directory, &operation)?;
+        Some((operation, directory))
+    } else {
+        None
+    };
+
+    let mut results: Vec<_> = moves
+        .iter()
+        .map(|(source, destination)| MoveItemResult {
+            source: source.clone(),
+            destination: destination.clone(),
+            outcome: MoveOutcome::NotAttempted,
+        })
+        .collect();
+    let mut cancelled = false;
+    for (index, (source, destination)) in moves.iter().enumerate() {
+        if is_cancelled() {
+            cancelled = true;
+            for result in &mut results[index..] {
+                result.outcome = MoveOutcome::Cancelled;
+            }
+            if let Some((operation, directory)) = journal_operation.as_mut() {
+                for (remaining_source, remaining_destination) in &moves[index..] {
+                    operation.set_failed(remaining_source, remaining_destination, "Cancelled")?;
+                }
+                persist_journal_operation(directory, operation)?;
+            }
+            break;
+        }
+        if let Err(error) = ensure_game_not_running(&mut is_running) {
+            results[index].outcome = MoveOutcome::Failed(error);
+            if let Some((operation, directory)) = journal_operation.as_mut() {
+                operation.set_failed(source, destination, "BlockedGameRunning")?;
+                for (remaining_source, remaining_destination) in &moves[index + 1..] {
+                    operation.set_failed(
+                        remaining_source,
+                        remaining_destination,
+                        "NotAttempted",
+                    )?;
+                }
+                persist_journal_operation(directory, operation)?;
+            }
+            break;
+        }
+        let total_bytes = sizes[index];
+        report_progress(MoveProgress {
+            phase: MovePhase::Moving,
+            completed_files: index,
+            total_files: moves.len(),
+            current_source: Some(source.clone()),
+            current_bytes: 0,
+            total_bytes,
+        });
+        if let Some((operation, directory)) = journal_operation.as_mut() {
+            operation.set_moving(source, destination)?;
+            persist_journal_operation(directory, operation)?;
+        }
+        let mut report_bytes = |current_bytes| {
+            report_progress(MoveProgress {
+                phase: MovePhase::Moving,
+                completed_files: index,
+                total_files: moves.len(),
+                current_source: Some(source.clone()),
+                current_bytes,
+                total_bytes,
+            })
+        };
+        let mut no_fault = || Ok(());
+        let move_result = if let Some((operation, directory)) = journal_operation.as_mut() {
+            move_without_overwrite_with_hooks(
+                source,
+                destination,
+                &mut report_bytes,
+                Some((operation, *directory)),
+                &mut is_cancelled,
+                &mut no_fault,
+            )
+        } else {
+            move_without_overwrite_with_hooks(
+                source,
+                destination,
+                &mut report_bytes,
+                None,
+                &mut is_cancelled,
+                &mut no_fault,
+            )
+        };
+        match move_result {
+            Ok(()) => results[index].outcome = MoveOutcome::Moved,
+            Err(MoveFailure::Cancelled) => {
+                cancelled = true;
+                results[index].outcome = MoveOutcome::Cancelled;
+                for result in &mut results[index + 1..] {
+                    result.outcome = MoveOutcome::Cancelled;
+                }
+                if let Some((operation, directory)) = journal_operation.as_mut() {
+                    operation.set_failed(source, destination, "Cancelled")?;
+                    for (remaining_source, remaining_destination) in &moves[index + 1..] {
+                        operation.set_failed(
+                            remaining_source,
+                            remaining_destination,
+                            "Cancelled",
+                        )?;
+                    }
+                    persist_journal_operation(directory, operation)?;
+                }
+                break;
+            }
+            Err(MoveFailure::Failed(error)) => {
+                results[index].outcome = MoveOutcome::Failed(error);
+                if let Some((operation, directory)) = journal_operation.as_mut() {
+                    let current_state = operation
+                        .items
+                        .iter()
+                        .find(|item| item.source == *source && item.destination == *destination)
+                        .map(|item| item.state.as_str());
+                    if current_state != Some("PromotedSourceRemains") {
+                        operation.set_failed(source, destination, "Failed")?;
+                        persist_journal_operation(directory, operation)?;
+                    }
+                }
+                break;
+            }
+        }
+        report_progress(MoveProgress {
+            phase: MovePhase::Moving,
+            completed_files: index + 1,
+            total_files: moves.len(),
+            current_source: Some(source.clone()),
+            current_bytes: total_bytes,
+            total_bytes,
+        });
     }
-    Ok(())
+    report_progress(MoveProgress {
+        phase: MovePhase::Completed,
+        completed_files: results
+            .iter()
+            .filter(|result| matches!(result.outcome, MoveOutcome::Moved))
+            .count(),
+        total_files: moves.len(),
+        current_source: None,
+        current_bytes: 0,
+        total_bytes: 0,
+    });
+    Ok(MoveBatchResult {
+        items: results,
+        cancelled,
+    })
 }
 
 pub fn destination_path(
@@ -1938,18 +2839,19 @@ pub fn create_zip(path: &Path, entries: &[(&str, &[u8])]) -> Result<(), String> 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir() -> PathBuf {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".test-work")
+        let path = std::env::temp_dir()
+            .join("beamng-mods-rust-tests")
             .join(format!(
                 "{}-{}",
                 std::process::id(),
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             ));
-        std::fs::create_dir_all(&path).expect("temporary directory");
+        std::fs::create_dir_all(&path).expect("fresh temporary directory");
         path
     }
 
@@ -2912,6 +3814,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_archive_in_batch_aborts_before_any_file_moves() {
+        let root = temp_dir();
+        let valid_source = root.join("valid.zip");
+        let invalid_source = root.join("invalid.zip");
+        let valid_destination = root.join("disabled").join("valid.zip");
+        let invalid_destination = root.join("disabled").join("invalid.zip");
+        create_zip(&valid_source, &[("vehicles/car/main.dae", b"fixture")]).expect("valid ZIP");
+        std::fs::write(&invalid_source, b"not a ZIP").expect("invalid ZIP");
+        assert!(execute_moves(
+            &[
+                (valid_source.clone(), valid_destination.clone()),
+                (invalid_source.clone(), invalid_destination.clone()),
+            ],
+            false,
+            || Ok(false),
+        )
+        .is_err());
+        assert!(valid_source.exists());
+        assert!(invalid_source.exists());
+        assert!(!valid_destination.exists());
+        assert!(!invalid_destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn executes_confirmed_batch_moves_to_disabled_storage_without_overwrite() {
         let root = temp_dir();
         let active = root.join("mods");
@@ -2940,6 +3867,411 @@ mod tests {
     }
 
     #[test]
+    fn staged_copy_promotes_only_a_valid_zip_and_reports_bytes() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("zip");
+        let source_size = std::fs::metadata(&source).expect("source metadata").len();
+        let mut reported = Vec::new();
+        copy_to_staging_with_hook(
+            &source,
+            &destination,
+            &mut |bytes| reported.push(bytes),
+            None,
+        )
+        .expect("staged copy");
+        assert!(!source.exists());
+        assert!(destination.exists());
+        assert!(inspect_archive(&destination).expect("destination ZIP").0);
+        assert!(!reported.is_empty());
+        assert!(reported.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            source_size,
+            std::fs::metadata(&destination)
+                .expect("destination metadata")
+                .len()
+        );
+        assert_eq!(
+            std::fs::read_dir(destination.parent().expect("parent"))
+                .expect("destination directory")
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn destination_created_after_preflight_is_never_overwritten() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("source ZIP");
+        let existing_bytes = b"created after preflight";
+        let mut inserted_after_preflight = false;
+        let result = execute_moves_with_progress(
+            &[(source.clone(), destination.clone())],
+            false,
+            || Ok(false),
+            || false,
+            |progress| {
+                if !inserted_after_preflight
+                    && progress.phase == MovePhase::Moving
+                    && progress.current_bytes == 0
+                {
+                    std::fs::create_dir_all(destination.parent().expect("destination parent"))
+                        .expect("destination directory");
+                    std::fs::write(&destination, existing_bytes).expect("late destination");
+                    inserted_after_preflight = true;
+                }
+            },
+        )
+        .expect("batch result");
+        assert!(inserted_after_preflight);
+        assert!(source.exists());
+        assert_eq!(
+            std::fs::read(&destination).expect("preserved destination"),
+            existing_bytes
+        );
+        assert!(matches!(result.items[0].outcome, MoveOutcome::Failed(_)));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn staged_copy_cancellation_cleans_partial_temp_and_retains_source() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        let journal_directory = root.join("journal");
+        let mut state = 0x6a09e667f3bcc909_u64;
+        let payload: Vec<u8> = (0..3 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        create_zip(&source, &[("vehicles/car/main.dae", payload.as_slice())])
+            .expect("large synthetic ZIP");
+        let operation = JournalOperation::new(
+            "cancelled-copy".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut copied_any_bytes = false;
+        let mut is_cancelled = || cancelled.load(Ordering::Relaxed);
+        let mut report_bytes = |bytes| {
+            if bytes > 0 {
+                copied_any_bytes = true;
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut no_fault = || Ok(());
+        let mut operation = operation;
+        let result = copy_to_staging_with_hooks(
+            &source,
+            &destination,
+            &mut report_bytes,
+            Some((&mut operation, &journal_directory)),
+            &mut is_cancelled,
+            &mut no_fault,
+        );
+        assert!(matches!(result, Err(MoveFailure::Cancelled)));
+        assert!(copied_any_bytes);
+        assert!(source.exists());
+        assert!(!destination.exists());
+        assert_eq!(
+            std::fs::read_dir(destination.parent().expect("destination parent"))
+                .expect("destination directory")
+                .count(),
+            0
+        );
+        let inspection = inspect_journals(&journal_directory).expect("journal inspection");
+        assert_eq!(inspection[0].items[0].state, "Cancelled");
+        assert!(inspection[0].items[0].temporary.is_none());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn failure_after_promotion_preserves_source_and_records_recoverable_state() {
+        let root = temp_dir();
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        let journal_directory = root.join("journal");
+        create_zip(
+            &source,
+            &[("vehicles/car/main.dae", b"complete synthetic archive")],
+        )
+        .expect("source ZIP");
+        let source_bytes = std::fs::read(&source).expect("source bytes");
+        let mut operation = JournalOperation::new(
+            "promotion-failure".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        let mut no_cancel = || false;
+        let mut fail_after_promotion =
+            || Err(std::io::Error::other("injected post-promotion fault"));
+        let result = copy_to_staging_with_hooks(
+            &source,
+            &destination,
+            &mut |_| {},
+            Some((&mut operation, &journal_directory)),
+            &mut no_cancel,
+            &mut fail_after_promotion,
+        );
+        assert!(matches!(result, Err(MoveFailure::Failed(_))));
+        assert!(source.exists());
+        assert!(destination.exists());
+        assert_eq!(
+            std::fs::read(&destination).expect("complete destination"),
+            source_bytes
+        );
+        assert!(inspect_archive(&destination).expect("destination ZIP").0);
+        let inspection = inspect_journals(&journal_directory).expect("journal inspection");
+        assert_eq!(inspection[0].items[0].state, "PromotedSourceRemains");
+        assert_eq!(inspection[0].items[0].source_status, PathPresence::Present);
+        assert_eq!(
+            inspection[0].items[0].destination_status,
+            PathPresence::Present
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn cancellation_is_cooperative_between_files_and_reports_each_outcome() {
+        let root = temp_dir();
+        let first = root.join("one.zip");
+        let second = root.join("two.zip");
+        let first_destination = root.join("disabled").join("one.zip");
+        let second_destination = root.join("disabled").join("two.zip");
+        create_zip(&first, &[("vehicles/car/one.dae", b"one")]).expect("first ZIP");
+        create_zip(&second, &[("vehicles/car/two.dae", b"two")]).expect("second ZIP");
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let result = execute_moves_with_progress(
+            &[
+                (first.clone(), first_destination.clone()),
+                (second.clone(), second_destination.clone()),
+            ],
+            false,
+            || Ok(false),
+            || cancelled.load(Ordering::Relaxed),
+            |event| {
+                if event.phase == MovePhase::Moving && event.completed_files == 1 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                progress.push((event.phase, event.completed_files));
+            },
+        )
+        .expect("cooperative cancellation");
+        assert!(result.cancelled);
+        assert_eq!(result.items[0].outcome, MoveOutcome::Moved);
+        assert_eq!(result.items[1].outcome, MoveOutcome::Cancelled);
+        assert!(!first.exists());
+        assert!(first_destination.exists());
+        assert!(second.exists());
+        assert!(!second_destination.exists());
+        for phase in [
+            MovePhase::Validating,
+            MovePhase::Moving,
+            MovePhase::Completed,
+        ] {
+            let counts: Vec<_> = progress
+                .iter()
+                .filter(|(event_phase, _)| *event_phase == phase)
+                .map(|(_, count)| *count)
+                .collect();
+            assert!(counts.windows(2).all(|pair| pair[0] <= pair[1]));
+        }
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn game_starting_mid_batch_stops_before_the_next_move() {
+        let root = temp_dir();
+        let first = root.join("one.zip");
+        let second = root.join("two.zip");
+        let third = root.join("three.zip");
+        let first_destination = root.join("disabled").join("one.zip");
+        let second_destination = root.join("disabled").join("two.zip");
+        let third_destination = root.join("disabled").join("three.zip");
+        create_zip(&first, &[("vehicles/car/one.dae", b"one")]).expect("first ZIP");
+        create_zip(&second, &[("vehicles/car/two.dae", b"two")]).expect("second ZIP");
+        create_zip(&third, &[("vehicles/car/three.dae", b"three")]).expect("third ZIP");
+        let mut checks = [false, false, true].into_iter();
+        let result = execute_moves_with_progress(
+            &[
+                (first.clone(), first_destination.clone()),
+                (second.clone(), second_destination.clone()),
+                (third.clone(), third_destination.clone()),
+            ],
+            false,
+            || Ok(checks.next().unwrap_or(true)),
+            || false,
+            |_| {},
+        )
+        .expect("partial batch result");
+        assert_eq!(result.items[0].outcome, MoveOutcome::Moved);
+        assert!(
+            matches!(&result.items[1].outcome, MoveOutcome::Failed(message) if message.contains("BeamNG.drive.x64.exe"))
+        );
+        assert_eq!(result.items[2].outcome, MoveOutcome::NotAttempted);
+        assert!(!first.exists());
+        assert!(first_destination.exists());
+        assert!(second.exists());
+        assert!(!second_destination.exists());
+        assert!(third.exists());
+        assert!(!third_destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn simultaneous_no_overwrite_moves_preserve_the_losing_source() {
+        let root = temp_dir();
+        let first = root.join("one.zip");
+        let second = root.join("two.zip");
+        let destination = root.join("disabled").join("same.zip");
+        create_zip(&first, &[("vehicles/car/one.dae", b"one")]).expect("first ZIP");
+        create_zip(&second, &[("vehicles/car/two.dae", b"two")]).expect("second ZIP");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |source: PathBuf, destination: PathBuf, barrier: Arc<std::sync::Barrier>| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                move_without_overwrite(&source, &destination)
+            })
+        };
+        let first_thread = run(first.clone(), destination.clone(), Arc::clone(&barrier));
+        let second_thread = run(second.clone(), destination.clone(), barrier);
+        let first_result = first_thread.join().expect("first mover");
+        let second_result = second_thread.join().expect("second mover");
+        assert_ne!(first_result.is_ok(), second_result.is_ok());
+        assert!(destination.exists());
+        assert_ne!(first.exists(), second.exists());
+        assert!(first.exists() || second.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    #[ignore = "synthetic 176-ZIP throughput benchmark; run explicitly with --ignored"]
+    fn synthetic_move_benchmark_176() {
+        const FILE_COUNT: usize = 176;
+        const PAYLOAD_SIZE: usize = 256 * 1024;
+        let root = temp_dir().join("move-benchmark");
+        let baseline_source = root.join("baseline-source");
+        let baseline_destination = root.join("baseline-destination");
+        let candidate_source = root.join("candidate-source");
+        let candidate_destination = root.join("candidate-destination");
+        for directory in [
+            &baseline_source,
+            &baseline_destination,
+            &candidate_source,
+            &candidate_destination,
+        ] {
+            std::fs::create_dir_all(directory).expect("benchmark directory");
+        }
+
+        for index in 0..FILE_COUNT {
+            let mut state = (index as u32).wrapping_add(0x9E37_79B9);
+            let payload: Vec<u8> = (0..PAYLOAD_SIZE)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            let filename = format!("synthetic-{index:03}.zip");
+            let entry = format!("vehicles/bench-{index:03}/main.dae");
+            for directory in [&baseline_source, &candidate_source] {
+                create_zip(
+                    &directory.join(&filename),
+                    &[(entry.as_str(), payload.as_slice())],
+                )
+                .expect("synthetic ZIP");
+            }
+        }
+        let total_size: u64 = (0..FILE_COUNT)
+            .map(|index| {
+                std::fs::metadata(baseline_source.join(format!("synthetic-{index:03}.zip")))
+                    .expect("benchmark metadata")
+                    .len()
+            })
+            .sum();
+
+        let validation_started = Instant::now();
+        for directory in [&baseline_source, &candidate_source] {
+            for entry in std::fs::read_dir(directory).expect("source entries") {
+                assert!(
+                    inspect_archive(&entry.expect("source entry").path())
+                        .expect("validate synthetic ZIP")
+                        .0
+                );
+            }
+        }
+        let validation_elapsed = validation_started.elapsed();
+
+        let baseline_started = Instant::now();
+        for index in 0..FILE_COUNT {
+            legacy_copy_move_for_benchmark(
+                &baseline_source.join(format!("synthetic-{index:03}.zip")),
+                &baseline_destination.join(format!("synthetic-{index:03}.zip")),
+            )
+            .expect("baseline copy move");
+        }
+        let baseline_elapsed = baseline_started.elapsed();
+
+        let candidate_started = Instant::now();
+        for index in 0..FILE_COUNT {
+            move_without_overwrite(
+                &candidate_source.join(format!("synthetic-{index:03}.zip")),
+                &candidate_destination.join(format!("synthetic-{index:03}.zip")),
+            )
+            .expect("candidate no-overwrite move");
+        }
+        let candidate_elapsed = candidate_started.elapsed();
+
+        for index in 0..FILE_COUNT {
+            let filename = format!("synthetic-{index:03}.zip");
+            let baseline = baseline_destination.join(&filename);
+            let candidate = candidate_destination.join(&filename);
+            assert!(inspect_archive(&baseline).expect("baseline ZIP").0);
+            assert!(inspect_archive(&candidate).expect("candidate ZIP").0);
+            assert_eq!(
+                std::fs::metadata(baseline)
+                    .expect("baseline metadata")
+                    .len(),
+                std::fs::metadata(candidate)
+                    .expect("candidate metadata")
+                    .len()
+            );
+        }
+        println!(
+            "synthetic-move-benchmark count={FILE_COUNT} payload_bytes={} zip_bytes={total_size} validation_both_ms={} legacy_copy_ms={} candidate_move_ms={}",
+            FILE_COUNT * PAYLOAD_SIZE,
+            validation_elapsed.as_millis(),
+            baseline_elapsed.as_millis(),
+            candidate_elapsed.as_millis()
+        );
+        std::fs::remove_dir_all(root.parent().expect("benchmark parent")).expect("cleanup");
+    }
+
+    fn legacy_copy_move_for_benchmark(source: &Path, destination: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(destination.parent().expect("destination parent"))
+            .map_err(|error| error.to_string())?;
+        let mut input = File::open(source).map_err(|error| error.to_string())?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(|error| error.to_string())?;
+        std::io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
+        output.sync_all().map_err(|error| error.to_string())?;
+        drop(output);
+        std::fs::remove_file(source).map_err(|error| error.to_string())
+    }
+
+    #[test]
     fn running_game_blocks_all_moves() {
         let root = temp_dir();
         let source = root.join("source.zip");
@@ -2958,5 +4290,154 @@ mod tests {
         let root = Path::new("mods");
         assert!(destination_path(root, Some(".."), "mod.zip").is_err());
         assert!(destination_path(root, None, "../mod.zip").is_err());
+    }
+
+    #[test]
+    fn journal_records_before_movement_and_inspection_is_read_only() {
+        let root = temp_dir();
+        let journal = root.join("app-journal");
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("zip");
+        let operation = JournalOperation::new(
+            "synthetic-operation".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        persist_journal_operation(&journal, &operation).expect("journal write");
+        let first = inspect_journals(&journal).expect("first inspection");
+        let second = inspect_journals(&journal).expect("second inspection");
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert!(first[0].incomplete);
+        assert_eq!(first[0].items[0].state, "BeforeMovement");
+        assert!(source.exists());
+        assert!(!destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn journal_reconciles_partial_complete_promoted_and_completed_states() {
+        let root = temp_dir();
+        let journal = root.join("app-journal");
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("zip");
+        let mut operation = JournalOperation::new(
+            "synthetic-crash".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        let owned_temp = destination
+            .parent()
+            .unwrap()
+            .join(".source.zip.beamng-mods-42-synthetic-crash-1.part");
+        std::fs::create_dir_all(destination.parent().unwrap()).expect("destination");
+        std::fs::write(&owned_temp, b"partial").expect("partial temp");
+
+        operation
+            .set_item_state(
+                &source,
+                &destination,
+                "TemporaryPartial",
+                Some(owned_temp.clone()),
+            )
+            .expect("partial state");
+        persist_journal_operation(&journal, &operation).expect("partial journal");
+        let inspection = inspect_journals(&journal).expect("partial inspect");
+        assert!(inspection[0].incomplete);
+        assert!(inspection[0].items[0]
+            .report
+            .contains("Nenhuma limpeza foi executada"));
+
+        operation
+            .set_item_state(
+                &source,
+                &destination,
+                "TemporaryComplete",
+                Some(owned_temp.clone()),
+            )
+            .expect("complete state");
+        persist_journal_operation(&journal, &operation).expect("complete journal");
+        assert!(inspect_journals(&journal).expect("complete inspect")[0].incomplete);
+
+        operation
+            .set_item_state(&source, &destination, "PromotedSourceRemains", None)
+            .expect("promoted state");
+        std::fs::rename(&owned_temp, &destination).expect("synthetic promotion");
+        persist_journal_operation(&journal, &operation).expect("promoted journal");
+        let inspection = inspect_journals(&journal).expect("promoted inspect");
+        assert!(inspection[0].incomplete);
+        assert!(source.exists());
+        assert!(destination.exists());
+        assert!(inspection[0].items[0]
+            .report
+            .contains("nenhuma copia sera apagada"));
+
+        operation
+            .set_item_state(&source, &destination, "Completed", None)
+            .expect("completed state");
+        persist_journal_operation(&journal, &operation).expect("completed journal");
+        std::fs::remove_file(&source).expect("remove synthetic source");
+        let inspection = inspect_journals(&journal).expect("completed inspect");
+        assert!(!inspection[0].incomplete);
+        let repeated = inspect_journals(&journal).expect("repeat inspect");
+        assert_eq!(inspection[0].operation_id, repeated[0].operation_id);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn unrelated_preexisting_file_is_never_treated_as_owned_temporary() {
+        let root = temp_dir();
+        let journal = root.join("app-journal");
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("zip");
+        let unrelated = root.join("unrelated.part");
+        std::fs::write(&unrelated, b"preexisting").expect("unrelated");
+        let mut operation = JournalOperation::new(
+            "unrelated-ownership".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        operation
+            .set_item_state(
+                &source,
+                &destination,
+                "TemporaryPartial",
+                Some(unrelated.clone()),
+            )
+            .expect("state");
+        persist_journal_operation(&journal, &operation).expect("journal");
+        let inspection = inspect_journals(&journal).expect("inspect");
+        assert!(inspection[0].items[0]
+            .report
+            .contains("nao tem identidade propria verificavel"));
+        assert!(unrelated.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn journal_write_failure_returns_error_before_move() {
+        let root = temp_dir();
+        let not_directory = root.join("journal-file");
+        std::fs::write(&not_directory, b"not a directory").expect("file");
+        let source = root.join("source.zip");
+        let destination = root.join("destination.zip");
+        create_zip(&source, &[("vehicles/car/main.dae", b"fixture")]).expect("zip");
+        let operation = JournalOperation::new(
+            "write-failure".to_owned(),
+            &[(source.clone(), destination.clone())],
+        );
+        assert!(persist_journal_operation(&not_directory, &operation).is_err());
+        assert!(execute_moves_with_progress_and_journal(
+            &[(source.clone(), destination.clone())],
+            false,
+            || Ok(false),
+            || false,
+            |_| {},
+            Some(&not_directory),
+        )
+        .is_err());
+        assert!(source.exists());
+        assert!(!destination.exists());
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

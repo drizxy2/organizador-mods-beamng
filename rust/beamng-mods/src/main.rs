@@ -1,9 +1,11 @@
 use beamng_mods::{
-    candidate_mods_paths, canonical_what_changes, create_zip, destination_path, duplicate_groups,
-    execute_moves, find_conflicts, inspect_info_json_keys, inspect_mod_with_metrics,
-    inspect_mod_with_source, inspect_mod_with_thumbnail, inspect_mod_with_thumbnail_and_metrics,
-    matches_what_changes_filter, validate_disabled_path, ModItem, ModState, SourceState,
-    CATEGORIES, MANAGED_FOLDERS, WHAT_CHANGES_TAGS,
+    candidate_mods_paths, canonical_what_changes, create_zip, default_journal_directory,
+    destination_path, duplicate_groups, execute_moves_with_progress_and_journal, find_conflicts,
+    inspect_info_json_keys, inspect_journals, inspect_mod_with_metrics, inspect_mod_with_source,
+    inspect_mod_with_thumbnail, inspect_mod_with_thumbnail_and_metrics,
+    matches_what_changes_filter, validate_disabled_path, JournalInspection, ModItem, ModState,
+    MoveBatchResult, MoveOutcome, MoveProgress, SourceState, CATEGORIES, MANAGED_FOLDERS,
+    WHAT_CHANGES_TAGS,
 };
 use eframe::egui;
 use egui::{Color32, RichText, TextureHandle};
@@ -20,6 +22,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 const STATE_REVIEW: Color32 = Color32::from_rgb(180, 83, 9);
 const STATE_IGNORED: Color32 = Color32::from_rgb(185, 28, 28);
@@ -725,7 +729,7 @@ fn main() -> eframe::Result<()> {
         }
     };
     if args.report_etiquetas {
-        if args.demo || args.what_if || args.dump_keys || args.dump_tags {
+        if args.demo || args.large_demo || args.what_if || args.dump_keys || args.dump_tags {
             eprintln!("--report-etiquetas nao pode ser combinado com outros modos de leitura.");
             std::process::exit(2);
         }
@@ -735,8 +739,17 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    if args.demo {
-        if let Err(error) = prepare_demo(&mut args) {
+    if args.demo && args.large_demo {
+        eprintln!("Use apenas um modo de demonstração: --demo ou --demo-large.");
+        std::process::exit(2);
+    }
+    if args.demo || args.large_demo {
+        let prepare = if args.large_demo {
+            prepare_large_demo(&mut args)
+        } else {
+            prepare_demo(&mut args)
+        };
+        if let Err(error) = prepare {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -796,6 +809,7 @@ struct Args {
     dump_tags: bool,
     report_etiquetas: bool,
     demo: bool,
+    large_demo: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -830,9 +844,10 @@ fn parse_args() -> Result<Args, String> {
             "--dump-tags" => args.dump_tags = true,
             "--report-etiquetas" => args.report_etiquetas = true,
             "--demo" => args.demo = true,
+            "--demo-large" => args.large_demo = true,
             "-h" | "--help" => {
                 println!(
-                    "Uso: beamng-mods [--mods-path CAMINHO] [--disabled-path CAMINHO] [--what-if] [--timing] [--dump-keys] [--dump-tags] [--report-etiquetas] [--demo]"
+                    "Uso: beamng-mods [--mods-path CAMINHO] [--disabled-path CAMINHO] [--what-if] [--timing] [--dump-keys] [--dump-tags] [--report-etiquetas] [--demo | --demo-large]"
                 );
                 std::process::exit(0);
             }
@@ -843,18 +858,47 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn prepare_demo(args: &mut Args) -> Result<(), String> {
+    validate_demo_args(args)?;
+    let root = new_demo_root("beamng-mods-demo")?;
+    prepare_demo_at(args, &root, create_demo_fixtures(&root)?)
+}
+
+fn prepare_large_demo(args: &mut Args) -> Result<(), String> {
+    validate_demo_args(args)?;
+    let root = new_demo_root("beamng-mods-large-demo")?;
+    let (mods, disabled) = create_large_demo_fixtures(&root)?;
+    args.large_demo = false;
+    args.demo = true;
+    prepare_demo_at(args, &root, (mods, disabled))
+}
+
+fn validate_demo_args(args: &Args) -> Result<(), String> {
     if args.mods_path.is_some() || args.disabled_path.is_some() {
-        return Err("--demo nao pode ser combinado com --mods-path ou --disabled-path.".to_owned());
+        return Err(
+            "O modo de demonstração nao pode ser combinado com --mods-path ou --disabled-path."
+                .to_owned(),
+        );
     }
+    Ok(())
+}
+
+fn new_demo_root(prefix: &str) -> Result<PathBuf, String> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "beamng-mods-demo-{}-{timestamp}",
-        std::process::id()
-    ));
-    let (mods, disabled) = create_demo_fixtures(&root)?;
+    let root = std::env::temp_dir().join(format!("{prefix}-{}-{timestamp}", std::process::id()));
+    std::fs::create_dir(&root)
+        .map_err(|error| format!("Nao foi possivel criar uma raiz temporaria nova: {error}"))?;
+    Ok(root)
+}
+
+fn prepare_demo_at(
+    args: &mut Args,
+    root: &Path,
+    fixtures: (PathBuf, PathBuf),
+) -> Result<(), String> {
+    let (mods, disabled) = fixtures;
     std::env::set_var("LOCALAPPDATA", root.join("appdata"));
     args.mods_path = Some(mods);
     args.disabled_path = Some(disabled);
@@ -863,6 +907,105 @@ fn prepare_demo(args: &mut Args) -> Result<(), String> {
         root.display()
     );
     eprintln!("[demo] Nenhum arquivo sera removido automaticamente.");
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct LargeDemoSpec {
+    name: String,
+    entry_path: String,
+    payload_bytes: u64,
+    disabled: bool,
+}
+
+fn large_demo_specs(
+    large_payload_bytes: u64,
+    small_payload_base: u64,
+    small_payload_step: u64,
+) -> Vec<LargeDemoSpec> {
+    let mut specs = Vec::with_capacity(200);
+    for index in 0..196 {
+        specs.push(LargeDemoSpec {
+            name: format!("large-demo-{index:03}.zip"),
+            entry_path: format!("vehicles/demo-{index:03}/main.dae"),
+            payload_bytes: small_payload_base + (index as u64 % 7) * small_payload_step,
+            disabled: index % 2 == 1,
+        });
+    }
+    specs.push(LargeDemoSpec {
+        name: "large-demo-196.zip".to_owned(),
+        entry_path: "vehicles/demo-large-a/main.dae".to_owned(),
+        payload_bytes: large_payload_bytes,
+        disabled: false,
+    });
+    specs.push(LargeDemoSpec {
+        name: "large-demo-197.zip".to_owned(),
+        entry_path: "vehicles/demo-large-b/main.dae".to_owned(),
+        payload_bytes: large_payload_bytes,
+        disabled: true,
+    });
+    for disabled in [false, true] {
+        specs.push(LargeDemoSpec {
+            name: "demo-conflict.zip".to_owned(),
+            entry_path: "vehicles/demo-conflict/main.dae".to_owned(),
+            payload_bytes: small_payload_base,
+            disabled,
+        });
+    }
+    specs
+}
+
+fn create_large_demo_fixtures(root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    create_large_demo_fixtures_with_sizes(root, 120 * 1024 * 1024, 64 * 1024, 16 * 1024)
+}
+
+fn create_large_demo_fixtures_with_sizes(
+    root: &Path,
+    large_payload_bytes: u64,
+    small_payload_base: u64,
+    small_payload_step: u64,
+) -> Result<(PathBuf, PathBuf), String> {
+    let mods = root.join("mods");
+    let disabled = root.join("mods-desativados");
+    std::fs::create_dir_all(&mods).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&disabled).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(root.join("appdata")).map_err(|error| error.to_string())?;
+    for spec in large_demo_specs(large_payload_bytes, small_payload_base, small_payload_step) {
+        let directory = if spec.disabled { &disabled } else { &mods };
+        write_synthetic_demo_zip(&directory.join(&spec.name), &spec)?;
+    }
+    Ok((mods, disabled))
+}
+
+fn write_synthetic_demo_zip(path: &Path, spec: &LargeDemoSpec) -> Result<(), String> {
+    let file = File::create(path).map_err(|error| error.to_string())?;
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer
+        .start_file(&spec.entry_path, options)
+        .map_err(|error| error.to_string())?;
+    let mut remaining = spec.payload_bytes;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut state = spec
+        .name
+        .bytes()
+        .fold(0x9e3779b97f4a7c15_u64, |state, byte| {
+            state.rotate_left(7) ^ u64::from(byte)
+        });
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        for byte in &mut buffer[..count] {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        writer
+            .write_all(&buffer[..count])
+            .map_err(|error| error.to_string())?;
+        remaining -= count as u64;
+    }
+    writer.finish().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1089,6 +1232,43 @@ struct ScanCandidate {
     subfolder: Option<String>,
 }
 
+#[derive(Default)]
+struct OperationCloseGuard {
+    confirmation_pending: bool,
+    close_after_operation: bool,
+}
+
+impl OperationCloseGuard {
+    fn intercept_close_request(&mut self, operation_active: bool) -> bool {
+        if operation_active {
+            self.confirmation_pending = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn confirm_cancel_and_close(&mut self, operation_active: bool) -> bool {
+        if operation_active {
+            self.close_after_operation = true;
+            self.confirmation_pending = true;
+            true
+        } else {
+            self.confirmation_pending = false;
+            false
+        }
+    }
+
+    fn continue_operation(&mut self) {
+        self.confirmation_pending = false;
+        self.close_after_operation = false;
+    }
+
+    fn finish_operation(&mut self) {
+        self.close_after_operation = false;
+    }
+}
+
 struct ManagerApp {
     args: Args,
     scan_context: egui::Context,
@@ -1137,6 +1317,13 @@ struct ManagerApp {
     thumbnail_loading: HashSet<PathBuf>,
     thumbnail_missing: HashSet<PathBuf>,
     preview: Option<PreviewState>,
+    operation_receiver: Option<Receiver<MoveWorkerEvent>>,
+    operation_cancel: Option<Arc<AtomicBool>>,
+    operation_progress: Option<MoveProgress>,
+    operation_summary: Option<String>,
+    journal_inspections: Vec<JournalInspection>,
+    journal_report_error: Option<String>,
+    close_guard: OperationCloseGuard,
     toast: Option<String>,
     details_open: bool,
     detail_path: Option<PathBuf>,
@@ -1151,6 +1338,17 @@ impl ManagerApp {
         let active_directory = args.mods_path.clone();
         let candidate_scan_pending = active_directory.is_none();
         let (candidate_sender, candidate_receiver) = mpsc::sync_channel(1);
+        let (journal_inspections, journal_report_error) =
+            match default_journal_directory() {
+                Some(directory) => match inspect_journals(&directory) {
+                    Ok(inspections) => (inspections, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                },
+                None => (
+                    Vec::new(),
+                    Some("LOCALAPPDATA/XDG_CONFIG_HOME nao esta definido; o journal nao pode ser localizado.".to_owned()),
+                ),
+            };
         let mut app = Self {
             args,
             scan_context: context.egui_ctx.clone(),
@@ -1199,6 +1397,13 @@ impl ManagerApp {
             thumbnail_loading: HashSet::new(),
             thumbnail_missing: HashSet::new(),
             preview: None,
+            operation_receiver: None,
+            operation_cancel: None,
+            operation_progress: None,
+            operation_summary: None,
+            journal_inspections,
+            journal_report_error,
+            close_guard: OperationCloseGuard::default(),
             toast: None,
             details_open: false,
             detail_path: None,
@@ -2119,6 +2324,8 @@ impl ManagerApp {
             });
         }
         let dependency_warnings = dependency_warnings(&self.items, &plans, action);
+        self.operation_progress = None;
+        self.operation_summary = None;
         self.preview = Some(PreviewState {
             action,
             plans,
@@ -2129,11 +2336,10 @@ impl ManagerApp {
     }
 
     fn execute_preview(&mut self) {
-        let Some(preview) = self.preview.take() else {
+        let Some(preview) = self.preview.as_ref() else {
             return;
         };
         if self.args.what_if {
-            self.toast = Some("Modo simulacao: nenhum arquivo ou pasta sera alterado.".to_owned());
             return;
         }
         if preview.plans.iter().any(|plan| plan.conflict) {
@@ -2150,21 +2356,146 @@ impl ManagerApp {
             self.toast = Some("Nenhuma movimentacao possivel; nada foi alterado.".to_owned());
             return;
         }
-        match execute_moves(&moves, false, beamng_is_running) {
-            Ok(()) => {
-                let result = self.remap_moved_overrides(&moves);
-                self.toast = Some(match result {
-                    Ok(()) => format!("Concluido: {} arquivo(s).", moves.len()),
-                    Err(error) => format!(
-                        "Arquivos movidos, mas nao foi possivel atualizar as correcoes manuais: {error}"
-                    ),
-                });
-                if let Some(active) = self.active_directory.clone() {
-                    self.active_directory = Some(active);
+        if self.operation_receiver.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let context = self.scan_context.clone();
+        thread::spawn(move || {
+            let mut last_update = Instant::now();
+            let journal_directory = default_journal_directory();
+            let result = if let Some(journal_directory) = journal_directory {
+                execute_moves_with_progress_and_journal(
+                    &moves,
+                    false,
+                    beamng_is_running,
+                    || worker_cancel.load(Ordering::Relaxed),
+                    |progress| {
+                        if last_update.elapsed().as_millis() >= 100
+                            || progress.phase != beamng_mods::MovePhase::Moving
+                            || progress.current_bytes == progress.total_bytes
+                        {
+                            last_update = Instant::now();
+                            let _ = sender.send(MoveWorkerEvent::Progress(progress));
+                            context.request_repaint();
+                        }
+                    },
+                    Some(&journal_directory),
+                )
+            } else {
+                Err("Diretorio do journal indisponivel; nenhum arquivo foi movido.".to_owned())
+            };
+            let _ = sender.send(MoveWorkerEvent::Finished(result));
+            context.request_repaint();
+        });
+        self.operation_receiver = Some(receiver);
+        self.operation_cancel = Some(cancel);
+        self.operation_progress = None;
+        self.operation_summary = Some("Preparando a operação…".to_owned());
+    }
+
+    fn receive_operation_events(&mut self, context: &egui::Context) {
+        let Some(receiver) = self.operation_receiver.as_ref() else {
+            return;
+        };
+        let events: Vec<_> = receiver.try_iter().collect();
+        let mut finished = false;
+        let mut moved = Vec::new();
+        for event in events {
+            match event {
+                MoveWorkerEvent::Progress(progress) => {
+                    self.operation_progress = Some(progress);
+                }
+                MoveWorkerEvent::Finished(result) => {
+                    finished = true;
+                    match result {
+                        Ok(result) => {
+                            let mut moved_count = 0;
+                            let mut failed_count = 0;
+                            let mut cancelled_count = 0;
+                            let mut not_attempted_count = 0;
+                            if let Some(preview) = self.preview.as_mut() {
+                                for item_result in result.items {
+                                    if let Some(plan) = preview
+                                        .plans
+                                        .iter_mut()
+                                        .find(|plan| plan.item.path == item_result.source)
+                                    {
+                                        match item_result.outcome {
+                                            MoveOutcome::Moved => {
+                                                moved_count += 1;
+                                                plan.status = "Movido".to_owned();
+                                                moved.push((
+                                                    item_result.source,
+                                                    item_result.destination,
+                                                ));
+                                            }
+                                            MoveOutcome::Failed(error) => {
+                                                failed_count += 1;
+                                                plan.status = format!("Falha: {error}");
+                                            }
+                                            MoveOutcome::Cancelled => {
+                                                cancelled_count += 1;
+                                                plan.status =
+                                                    "Cancelado antes deste arquivo".to_owned();
+                                            }
+                                            MoveOutcome::NotAttempted => {
+                                                not_attempted_count += 1;
+                                                plan.status =
+                                                    "Nao tentado: operacao interrompida".to_owned();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.operation_summary = Some(format!(
+                                "{} movidos | {} falharam | {} cancelados | {} nao tentados{}",
+                                moved_count,
+                                failed_count,
+                                cancelled_count,
+                                not_attempted_count,
+                                if result.cancelled {
+                                    " | cancelamento solicitado"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        Err(error) => {
+                            self.operation_summary =
+                                Some(format!("Pré-validação interrompida: {error}"));
+                            if let Some(preview) = self.preview.as_mut() {
+                                for plan in &mut preview.plans {
+                                    if !plan.same_path {
+                                        plan.status =
+                                            "Sem alteracao: pre-validacao falhou".to_owned();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if finished {
+            self.operation_receiver = None;
+            self.operation_cancel = None;
+            self.close_guard.finish_operation();
+            if !moved.is_empty() {
+                if let Err(error) = self.remap_moved_overrides(&moved) {
+                    self.operation_summary = Some(format!(
+                        "{}; arquivos movidos, mas falhou ao atualizar correcoes manuais: {error}",
+                        self.operation_summary.as_deref().unwrap_or_default()
+                    ));
+                }
+                if self.active_directory.is_some() {
                     self.begin_scan();
                 }
             }
-            Err(error) => self.toast = Some(error),
+        } else if self.operation_receiver.is_some() {
+            context.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -2324,6 +2655,11 @@ struct PreviewState {
     dependency_warnings: Vec<(String, bool)>,
     confirmation: String,
     dependency_confirmed: bool,
+}
+
+enum MoveWorkerEvent {
+    Progress(MoveProgress),
+    Finished(Result<MoveBatchResult, String>),
 }
 
 fn collect_zip_candidates(active: &Path, disabled: &Path) -> (Vec<ScanCandidate>, Vec<String>) {
@@ -2970,9 +3306,103 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn journal_item_details(item: &beamng_mods::JournalInspectionItem) -> Vec<String> {
+    let path_status = |label: &str, path: &Path, status: &beamng_mods::PathPresence| {
+        if path.as_os_str().is_empty() {
+            format!("{label}: (não registrado)")
+        } else {
+            format!(
+                "{label}: {} ({})",
+                path.display(),
+                match status {
+                    beamng_mods::PathPresence::Present => "presente".to_owned(),
+                    beamng_mods::PathPresence::Missing => "ausente".to_owned(),
+                    beamng_mods::PathPresence::Unavailable(error) => {
+                        format!("indisponível: {error}")
+                    }
+                }
+            )
+        }
+    };
+    let mut details = vec![
+        path_status("Origem", &item.source, &item.source_status),
+        path_status("Destino", &item.destination, &item.destination_status),
+    ];
+    if let (Some(temporary), Some(status)) = (&item.temporary, &item.temporary_status) {
+        details.push(path_status("Temporário", temporary, status));
+    } else {
+        details.push("Temporário: (não registrado)".to_owned());
+    }
+    details
+}
+
 impl eframe::App for ManagerApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if context.input(|input| input.viewport().close_requested())
+            && self
+                .close_guard
+                .intercept_close_request(self.operation_receiver.is_some())
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.receive_scan_events(context);
+        self.receive_operation_events(context);
+        if self.close_guard.confirmation_pending {
+            let mut open = true;
+            let mut cancel_and_close = false;
+            let mut continue_operation = false;
+            let operation_active = self.operation_receiver.is_some();
+            egui::Window::new("Fechar durante movimentação")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(context, |ui| {
+                    if operation_active {
+                        if self.close_guard.close_after_operation {
+                            ui.label("Cancelamento solicitado. A janela permanecerá aberta até o worker terminar e atualizar os resultados.");
+                            if ui.button("Manter janela aberta").clicked() {
+                                continue_operation = true;
+                            }
+                        } else {
+                            ui.label("A movimentação está ativa. Você pode pedir cancelamento seguro entre blocos/arquivos e aguardar o resultado, ou continuar a operação.");
+                            ui.horizontal(|ui| {
+                                if ui.button("Cancelar e aguardar resultado").clicked() {
+                                    cancel_and_close = true;
+                                }
+                                if ui.button("Continuar operação").clicked() {
+                                    continue_operation = true;
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            self.operation_summary
+                                .as_deref()
+                                .unwrap_or("Nenhuma movimentação está ativa."),
+                        );
+                        ui.label("O worker terminou; os resultados estão disponíveis na prévia.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Fechar aplicativo").clicked() {
+                                cancel_and_close = true;
+                            }
+                            if ui.button("Continuar usando").clicked() {
+                                continue_operation = true;
+                            }
+                        });
+                    }
+                });
+            if !open || continue_operation {
+                self.close_guard.continue_operation();
+            } else if cancel_and_close {
+                if self.close_guard.confirm_cancel_and_close(operation_active) {
+                    if let Some(cancel) = &self.operation_cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         egui::TopBottomPanel::top("filters")
             .frame(
                 egui::Frame::default()
@@ -3099,10 +3529,11 @@ impl eframe::App for ManagerApp {
                     .iter()
                     .filter(|item| item.recognized && self.selected.contains(&item.path))
                     .count();
+                let actions_enabled = self.operation_receiver.is_none();
                 if action_button(
                     ui,
                     "Ativar selecionados",
-                    selected_count > 0,
+                    selected_count > 0 && actions_enabled,
                     ACTION_BLUE,
                     Color32::WHITE,
                     ACTION_BLUE,
@@ -3114,7 +3545,7 @@ impl eframe::App for ManagerApp {
                 if action_button(
                     ui,
                     "Desativar selecionados",
-                    selected_count > 0,
+                    selected_count > 0 && actions_enabled,
                     ACTION_CORAL,
                     Color32::WHITE,
                     ACTION_CORAL,
@@ -3126,7 +3557,7 @@ impl eframe::App for ManagerApp {
                 if action_button(
                     ui,
                     "Ativar todos visíveis",
-                    !self.visible_indices_cache.is_empty(),
+                    !self.visible_indices_cache.is_empty() && actions_enabled,
                     ACTION_GREEN,
                     Color32::WHITE,
                     ACTION_GREEN,
@@ -3138,7 +3569,7 @@ impl eframe::App for ManagerApp {
                 if action_button(
                     ui,
                     "Desativar todos visíveis",
-                    !self.visible_indices_cache.is_empty(),
+                    !self.visible_indices_cache.is_empty() && actions_enabled,
                     ACTION_SLATE,
                     Color32::WHITE,
                     ACTION_SLATE,
@@ -3150,7 +3581,7 @@ impl eframe::App for ManagerApp {
                 if action_button(
                     ui,
                     "Organizar selecionados por categoria",
-                    selected_count > 0,
+                    selected_count > 0 && actions_enabled,
                     ACTION_SECONDARY,
                     FOOTER_TEXT,
                     MUTED_TEXT,
@@ -3167,7 +3598,7 @@ impl eframe::App for ManagerApp {
                 if action_button(
                     ui,
                     "Revisar cópias extras",
-                    has_active_duplicates,
+                    has_active_duplicates && actions_enabled,
                     ACTION_SECONDARY,
                     FOOTER_TEXT,
                     MUTED_TEXT,
@@ -3744,6 +4175,34 @@ impl eframe::App for ManagerApp {
                         STATE_REVIEW,
                         "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
                     );
+                    if let Some(summary) = &self.operation_summary {
+                        ui.separator();
+                        ui.label(summary);
+                    }
+                    if let Some(progress) = &self.operation_progress {
+                        let phase = match progress.phase {
+                            beamng_mods::MovePhase::Validating => "Validando",
+                            beamng_mods::MovePhase::Moving => "Movendo",
+                            beamng_mods::MovePhase::Completed => "Concluído",
+                        };
+                        if progress.phase == beamng_mods::MovePhase::Completed {
+                            ui.label(format!(
+                                "{phase}: {}/{} arquivo(s)",
+                                progress.completed_files, progress.total_files
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "{phase}: {}/{} arquivo(s) | {} / {}",
+                                progress.completed_files,
+                                progress.total_files,
+                                format_size(progress.current_bytes),
+                                format_size(progress.total_bytes)
+                            ));
+                        }
+                        if let Some(path) = &progress.current_source {
+                            ui.small(path.display().to_string());
+                        }
+                    }
                     if self.args.what_if {
                         ui.label(
                             "WhatIf: confira origem, destino e conflitos. Nenhum arquivo sera alterado.",
@@ -3809,6 +4268,19 @@ impl eframe::App for ManagerApp {
                         if ui.button("Fechar").clicked() {
                             close_requested = true;
                         }
+                    } else if self.operation_receiver.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label("Operação em andamento. A cópia cancelável para entre blocos de 1 MiB; renomeações atômicas terminam antes do cancelamento do próximo arquivo.");
+                            if ui.button("Cancelar após arquivo atual").clicked() {
+                                if let Some(cancel) = &self.operation_cancel {
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    } else if self.operation_summary.is_some() {
+                        if ui.button("Fechar").clicked() {
+                            close_requested = true;
+                        }
                     } else if !preview.plans.iter().any(|plan| plan.conflict) {
                         ui.horizontal(|ui| {
                             ui.label("Confirmação");
@@ -3822,7 +4294,8 @@ impl eframe::App for ManagerApp {
                                 .add_enabled(
                                     preview.confirmation == "SIM"
                                         && (preview.dependency_warnings.is_empty()
-                                            || preview.dependency_confirmed),
+                                            || preview.dependency_confirmed)
+                                        && self.operation_receiver.is_none(),
                                     egui::Button::new("Confirmar"),
                                 )
                                 .clicked()
@@ -3837,11 +4310,55 @@ impl eframe::App for ManagerApp {
                         close_requested = true;
                     }
                 });
+            if self.operation_receiver.is_some() {
+                open = true;
+            }
             if confirm {
                 self.execute_preview();
-            } else if !open || close_requested {
+            } else if (!open || close_requested) && self.operation_receiver.is_none() {
                 self.preview = None;
             }
+        }
+        if let Some(error) = self.journal_report_error.as_ref() {
+            egui::TopBottomPanel::bottom("journal-report-error").show(context, |ui| {
+                ui.colored_label(STATE_IGNORED, format!("Journal: {error}"));
+            });
+        }
+        if !self.journal_inspections.is_empty() {
+            egui::Window::new("Operações incompletas detectadas")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(620.0)
+                    .show(context, |ui| {
+                        ui.label(
+                            "Inspeção somente leitura. Nenhuma recuperação automática será executada.",
+                        );
+                        ui.label(
+                            "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for inspection in &self.journal_inspections {
+                                    ui.separator();
+                                    ui.strong(format!(
+                                        "Operação {}{}",
+                                        inspection.operation_id,
+                                        if inspection.incomplete {
+                                            " — incompleta"
+                                        } else {
+                                            " — concluída"
+                                        }
+                                    ));
+                                    for item in &inspection.items {
+                                        for detail in journal_item_details(item) {
+                                            ui.small(detail);
+                                        }
+                                        ui.label(format!("Estado: {}; {}", item.state, item.report));
+                                    }
+                                }
+                            });
+                    });
         }
         if let Some(message) = &self.toast {
             let mut open = true;
@@ -4021,7 +4538,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use beamng_mods::{create_zip, MANAGED_FOLDERS};
+    use beamng_mods::{create_zip, MovePhase, MANAGED_FOLDERS};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -4060,8 +4577,8 @@ mod tests {
     }
 
     fn temp_dir() -> PathBuf {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(".test-work")
+        let path = std::env::temp_dir()
+            .join("beamng-mods-gui-tests")
             .join(format!(
                 "gui-{}-{}",
                 std::process::id(),
@@ -4110,6 +4627,152 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| item.dependencies.iter().any(|dep| dep == "Demo Library")));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn large_demo_plan_and_scaled_fixtures_have_exact_count_sizes_and_conflict() {
+        const LARGE_BYTES: u64 = 120 * 1024 * 1024;
+        let plan = large_demo_specs(LARGE_BYTES, 64 * 1024, 16 * 1024);
+        assert_eq!(plan.len(), 200);
+        assert_eq!(
+            plan.iter()
+                .filter(|spec| spec.payload_bytes == LARGE_BYTES)
+                .count(),
+            2
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|spec| spec.name == "demo-conflict.zip")
+                .count(),
+            2
+        );
+        assert!(plan
+            .iter()
+            .filter(|spec| spec.name != "demo-conflict.zip" && spec.payload_bytes != LARGE_BYTES)
+            .map(|spec| spec.payload_bytes)
+            .collect::<HashSet<_>>()
+            .len()
+            > 1);
+
+        let root = temp_dir();
+        let (mods, disabled) = create_large_demo_fixtures_with_sizes(&root, 4 * 1024, 512, 128)
+            .expect("scaled large demo fixtures");
+        let (candidates, errors) = collect_zip_candidates(&mods, &disabled);
+        assert!(errors.is_empty());
+        assert_eq!(candidates.len(), 200);
+        assert_eq!(
+            std::fs::read_dir(&mods).expect("active entries").count()
+                + std::fs::read_dir(&disabled)
+                    .expect("disabled entries")
+                    .count(),
+            200
+        );
+        for candidate in &candidates {
+            assert!(
+                beamng_mods::inspect_archive(&candidate.path)
+                    .expect("synthetic archive")
+                    .0
+            );
+        }
+        let active_conflict =
+            std::fs::read(mods.join("demo-conflict.zip")).expect("active conflict source");
+        let disabled_conflict =
+            std::fs::read(disabled.join("demo-conflict.zip")).expect("pre-seeded conflict");
+        assert_eq!(active_conflict, disabled_conflict);
+        assert!(
+            std::fs::metadata(mods.join("large-demo-196.zip"))
+                .expect("first large fixture")
+                .len()
+                > 4 * 1024
+        );
+        assert!(
+            std::fs::metadata(disabled.join("large-demo-197.zip"))
+                .expect("second large fixture")
+                .len()
+                > 4 * 1024
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn close_guard_defers_window_close_until_worker_result_and_allows_declining() {
+        let mut guard = OperationCloseGuard::default();
+        assert!(guard.intercept_close_request(true));
+        assert!(guard.confirmation_pending);
+        assert!(guard.confirm_cancel_and_close(true));
+        assert!(guard.close_after_operation);
+        guard.finish_operation();
+        assert!(!guard.close_after_operation);
+        assert!(guard.confirmation_pending);
+        guard.continue_operation();
+        assert!(!guard.confirmation_pending);
+    }
+
+    #[test]
+    fn journal_display_reports_all_paths_and_existence_without_mutating_files() {
+        let root = temp_dir();
+        let journal_directory = root.join("journal");
+        let source = root.join("source.zip");
+        let destination = root.join("disabled").join("source.zip");
+        let temporary = destination
+            .parent()
+            .expect("destination parent")
+            .join(".source.zip.beamng-mods-display-check-1.part");
+        std::fs::create_dir_all(temporary.parent().expect("temporary parent"))
+            .expect("temporary directory");
+        std::fs::write(&source, b"synthetic source").expect("synthetic source");
+        std::fs::write(&temporary, b"synthetic temporary").expect("synthetic temporary");
+        std::fs::create_dir_all(&journal_directory).expect("journal directory");
+        let journal_path = journal_directory.join("operation-display-check.json");
+        std::fs::write(
+            &journal_path,
+            serde_json::json!({
+                "version": 1,
+                "operation_id": "display-check",
+                "items": [{
+                    "source": source,
+                    "destination": destination,
+                    "temporary": temporary,
+                    "state": "TemporaryPartial"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("journal fixture");
+        let journal_before = std::fs::read(&journal_path).expect("journal bytes before");
+        let source_before = std::fs::read(&source).expect("source bytes before");
+        let temporary_before = std::fs::read(&temporary).expect("temporary bytes before");
+
+        let inspection = inspect_journals(&journal_directory).expect("read-only inspection");
+        let item = &inspection[0].items[0];
+        let details = journal_item_details(item);
+        assert!(details
+            .iter()
+            .any(|line| line.contains(&source.display().to_string())));
+        assert!(details
+            .iter()
+            .any(|line| line.contains(&destination.display().to_string())));
+        assert!(details.iter().any(|line| {
+            line.contains(&temporary.display().to_string()) && line.contains("presente")
+        }));
+        assert_eq!(item.destination_status, beamng_mods::PathPresence::Missing);
+        assert_eq!(
+            item.temporary_status,
+            Some(beamng_mods::PathPresence::Present)
+        );
+        assert_eq!(
+            std::fs::read(&journal_path).expect("journal bytes after"),
+            journal_before
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("source bytes after"),
+            source_before
+        );
+        assert_eq!(
+            std::fs::read(&temporary).expect("temporary bytes after"),
+            temporary_before
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -4424,5 +5087,56 @@ mod tests {
                 && candidate.subfolder.as_deref() == Some("Sons")
         }));
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn gui_event_loop_receives_frames_while_move_worker_is_blocked() {
+        let context = egui::Context::default();
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = sender.send(MoveWorkerEvent::Progress(MoveProgress {
+                phase: MovePhase::Moving,
+                completed_files: 0,
+                total_files: 1,
+                current_source: Some(PathBuf::from("synthetic.zip")),
+                current_bytes: 1,
+                total_bytes: 10,
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = sender.send(MoveWorkerEvent::Finished(Ok(MoveBatchResult {
+                items: Vec::new(),
+                cancelled: false,
+            })));
+        });
+
+        let mut frame_count = 0;
+        let mut progress_received = false;
+        let started = Instant::now();
+        while started.elapsed() < std::time::Duration::from_millis(300) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let _ = context.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("worker responsiveness frame");
+                });
+            });
+            frame_count += 1;
+            if receiver
+                .try_iter()
+                .any(|event| matches!(event, MoveWorkerEvent::Progress(_)))
+            {
+                progress_received = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker.join().expect("worker");
+        assert!(frame_count >= 10);
+        assert!(progress_received);
     }
 }
