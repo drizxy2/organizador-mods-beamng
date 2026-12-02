@@ -1,0 +1,18 @@
+{
+	"mcpServers": {
+		"contextforge": {
+			"type": "stdio",
+			"command": "npx",
+			"args": [
+				"-y",
+				"contextforge-mcp"
+			],
+			"tools": [
+				"*"
+			],
+			"env": {
+				"CONTEXTFORGE_API_KEY": "${CONTEXTFORGE_API_KEY}"
+			}
+		}
+	}
+}

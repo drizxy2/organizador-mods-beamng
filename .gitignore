@@ -27,3 +27,6 @@ target/
 .vscode/
 .idea/
 *.code-workspace
+/.vscode/mcp.json
+.serena/
+testar-demo.cmd
