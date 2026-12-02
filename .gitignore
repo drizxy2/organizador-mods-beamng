@@ -1,6 +1,7 @@
 # Rust build outputs
 rust/**/target/
 target/
+/dist/
 
 # Rust and native build products
 *.exe
@@ -27,6 +28,7 @@ target/
 .vscode/
 .idea/
 *.code-workspace
+/.mcp.json
 /.vscode/mcp.json
 .serena/
 testar-demo.cmd
