@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1-rc.2 — 2026-12-02
 
 ### Changed
 - A GUI Rust executa a pré-validação e a movimentação em segundo plano, com progresso por fase/arquivo, bytes do item atual, cancelamento cooperativo em cópias por blocos de 1 MiB e resultados individuais.
@@ -12,6 +12,13 @@
 - A prioridade das etiquetas agora coloca Gráfico antes de Mecânica; trailers próprios podem ser identificados como Veículo. O cache de etiquetas foi invalidado para recalcular os resultados.
 - `--demo-large` cria 200 ZIPs sintéticos em `%TEMP%`, incluindo dois payloads de 120 MiB e um conflito de destino previamente gerado; nenhum arquivo é removido automaticamente.
 - O harness de benchmark ignora ZIPs reais e foi medido somente com fixtures sintéticas. Os resultados ficam registrados em `STATUS.md`.
+
+### Validation
+- `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passed.
+- `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passed.
+- `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passed (51 library tests + 13 GUI tests; 1 library benchmark ignored).
+- `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passed.
+- Real BeamNG.drive end-to-end testing and manual heuristic review remain pending; this is not a stable release.
 
 ## 0.2.0-rc.2 — 2026-12-01
 

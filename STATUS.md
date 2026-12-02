@@ -2,6 +2,14 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
+## Release candidate 0.2.1-rc.2 — 2026-12-02
+- Estado: Implementado (aguardando teste); versão candidata, não estável.
+- Versão atualizada para `0.2.1-rc.2` em `Cargo.toml` e `Cargo.lock`; changelog registra as mudanças e validações desta entrega.
+- Validação offline: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou; `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou; `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (51 testes da biblioteca + 13 da GUI; 1 benchmark da biblioteca ignorado); `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
+- Artefatos: `dist\beamng-mods-v0.2.1-rc.2.exe` (SHA-256 `49660051193826e0239dc0e764ea789b9fdb2eebb22c6399ddbb013179fe2315`) e `dist\beamng-mods-v0.2.1-rc.2-win64.zip` (SHA-256 `567e4cc068690089e5751f81a2907e8ee177e54ab944bb08e30a316411347e53`). O ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md`; `dist\SHA256SUMS.txt` registra os dois hashes desta versão e preserva os anteriores.
+- Pendente: revisão humana das heurísticas e E2E com BeamNG real. Nenhum mod real, caminho real de mods ou `db.json` foi acessado; a demonstração de 200 ZIPs não foi gerada.
+- Notion: dry-run do projeto mostrou 0 alterações de checklist (8/11, 72%). Sync live bloqueado pela regra de escopo, que exige uma alteração planejada real; marcos existentes foram preservados.
+
 ## Execução do plano de desempenho — 2026-12-02
 - Estado desta alteração: Implementado (aguardando teste). O executável publicado `dist\beamng-mods-v0.2.0-rc.2.exe` não foi substituído; será necessário compilar a fonte atualizada para testar a nova GUI.
 - Feito: GUI executa pré-validação e movimentação em worker, com progresso por fase/arquivo/bytes. Cancelamento ocorre entre blocos de 1 MiB na cópia e entre arquivos; renomeação atômica não é interrompida. Fechar a janela durante operação oferece confirmação, cancelamento seguro e espera pelo resultado, além da opção de manter a janela aberta.
