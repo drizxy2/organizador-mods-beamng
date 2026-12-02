@@ -11,12 +11,13 @@
 - Pendente: conferir manualmente a nova GUI em `--demo` com os ZIPs sintéticos; teste E2E com o BeamNG real continua pendente. Nenhum mod real, caminho real de mods ou `db.json` foi acessado.
 - Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
 
-## Preparação da publicação v0.2.3 — 2026-12-02
-- Estado: Em andamento; fonte e Cargo.lock atualizados para `0.2.3`.
-- A publicação será marcada como prerelease no GitHub enquanto a validação manual da GUI em demo e o E2E real permanecerem pendentes.
+## Prerelease v0.2.3 — 2026-12-02
+- Estado: Implementado (aguardando teste); release GitHub `v0.2.3` criada como prerelease, sem marcar como estável.
+- A GUI Rust foi redesenhada com prévia modal centralizada, resumo e caminhos relativos, tooltips completos, barra contextual, menu Ferramentas, filtros em chips e linhas compactas; o fluxo comum de confirmação foi simplificado, preservando confirmações explícitas para conflitos e revisão de cópias extras.
 - Validação offline: fmt, Clippy (`-D warnings`), 66 testes (1 benchmark ignorado) e build release passaram.
-- Assets locais verificados: `dist\beamng-mods-v0.2.3.exe` (6.692.352 bytes; SHA-256 `aa0461789b94f408f7595a2181b25fd5f4ef1648d216b5ff7171d72e62b94dcd`) e `dist\beamng-mods-v0.2.3-win64.zip` (3.062.110 bytes; SHA-256 `b4a4bb6952aed2a5f52960891954bb7d9fa1e6bf6ed85a569b5525c322027156`). O ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz; ambos os hashes conferem com `dist\SHA256SUMS.txt`.
-- Pendente: commit/tag/push e criação da prerelease GitHub; validação manual da GUI em demo e E2E real continuam pendentes.
+- Assets anexados: `dist\beamng-mods-v0.2.3.exe` (6.692.352 bytes; SHA-256 `aa0461789b94f408f7595a2181b25fd5f4ef1648d216b5ff7171d72e62b94dcd`), `dist\beamng-mods-v0.2.3-win64.zip` (3.062.110 bytes; SHA-256 `b4a4bb6952aed2a5f52960891954bb7d9fa1e6bf6ed85a569b5525c322027156`) e `dist\SHA256SUMS.txt` (578 bytes; SHA-256 `8605e17168e4ccf59b49a64c1487ebb956a448824edf3475bdb237c2428b0548`). Os hashes do executável e ZIP conferem com o arquivo de somas; o ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz.
+- Pendente: conferência manual da GUI em `--demo` e teste E2E com o BeamNG.drive real; ambos permanecem pendentes. Nenhum mod real, caminho real de mods ou `db.json` foi acessado.
+- Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live bloqueado pela regra de escopo, que exige uma alteração planejada real.
 
 ## Release candidate 0.2.1-rc.2 — 2026-12-02
 - Estado: Implementado (aguardando teste); versão candidata, não estável.
