@@ -2432,14 +2432,10 @@ impl ManagerApp {
         if self.args.what_if {
             return;
         }
-        if preview.plans.iter().any(|plan| plan.conflict) {
-            self.toast = Some("Ha conflitos na previa; nenhuma movimentacao foi feita.".to_owned());
-            return;
-        }
         let moves: Vec<_> = preview
             .plans
             .iter()
-            .filter(|plan| !plan.same_path)
+            .filter(|plan| plan_can_move(plan.conflict, plan.same_path))
             .map(|plan| (plan.item.path.clone(), plan.destination.clone()))
             .collect();
         if moves.is_empty() {
@@ -4362,17 +4358,21 @@ impl eframe::App for ManagerApp {
                 .show(context, |ui| {
                     ui.set_min_width(760.0);
                     ui.heading(&preview.title);
-                    let moving_count = preview.plans.iter().filter(|plan| !plan.same_path).count();
                     let conflict_count = preview.plans.iter().filter(|plan| plan.conflict).count();
                     let has_conflicts = conflict_count > 0;
+                    let movable_count = preview
+                        .plans
+                        .iter()
+                        .filter(|plan| plan_can_move(plan.conflict, plan.same_path))
+                        .count();
                     let total_bytes: u64 = preview
                         .plans
                         .iter()
-                        .filter(|plan| !plan.same_path)
+                        .filter(|plan| plan_can_move(plan.conflict, plan.same_path))
                         .map(|plan| plan.item.size_bytes)
                         .sum();
                     ui.label(format!(
-                        "{moving_count} item(ns) previstos · tamanho total selecionado {}",
+                        "{movable_count} item(ns) sem conflito para mover · tamanho total {}",
                         format_size(total_bytes)
                     ));
                     ui.add(
@@ -4426,12 +4426,16 @@ impl eframe::App for ManagerApp {
                         );
                     }
                     if has_conflicts {
-                        ui.colored_label(
-                            STATE_IGNORED,
+                        let message = if movable_count == 0 {
                             format!(
-                                "Bloqueado por {conflict_count} conflito(s): 0 de {moving_count} itens serão movidos. Desmarque ou resolva os conflitos e gere uma nova prévia."
-                            ),
-                        );
+                                "{conflict_count} conflito(s); nenhum item pode ser movido. Os itens em conflito ficam intactos. Resolva-os e gere outra prévia."
+                            )
+                        } else {
+                            format!(
+                                "{conflict_count} conflito(s) ficarão intactos. Os outros {movable_count} itens podem ser movidos após confirmação."
+                            )
+                        };
+                        ui.colored_label(STATE_IGNORED, message);
                     }
                     if !preview.dependency_warnings.is_empty() {
                         ui.separator();
@@ -4512,7 +4516,7 @@ impl eframe::App for ManagerApp {
                     });
                     if confirmation_input_visible(
                         preview.confirmation_required,
-                        has_conflicts,
+                        movable_count,
                         self.args.what_if,
                         operation_active,
                     ) {
@@ -4537,7 +4541,7 @@ impl eframe::App for ManagerApp {
                         });
                     } else {
                         ui.separator();
-                        if has_conflicts {
+                        if movable_count == 0 {
                             if ui.button("Fechar prévia").clicked() {
                                 close_requested = true;
                             }
@@ -4550,8 +4554,7 @@ impl eframe::App for ManagerApp {
                                 || preview.confirmation == "SIM";
                             if ui
                                 .add_enabled(
-                                    !has_conflicts
-                                        && dependencies_confirmed
+                                    dependencies_confirmed
                                         && confirmation_entered,
                                     egui::Button::new(if self.operation_summary.is_some() {
                                         "Fechar"
@@ -4728,11 +4731,15 @@ fn destination_conflict_key(path: &Path) -> String {
 
 fn confirmation_input_visible(
     confirmation_required: bool,
-    has_conflicts: bool,
+    movable_count: usize,
     what_if: bool,
     operation_active: bool,
 ) -> bool {
-    confirmation_required && !has_conflicts && !what_if && !operation_active
+    confirmation_required && movable_count > 0 && !what_if && !operation_active
+}
+
+fn plan_can_move(conflict: bool, same_path: bool) -> bool {
+    !conflict && !same_path
 }
 
 fn journal_inspections_needing_attention(
@@ -4836,11 +4843,22 @@ mod tests {
     }
 
     #[test]
-    fn conflicted_preview_does_not_request_unusable_confirmation() {
-        assert!(confirmation_input_visible(true, false, false, false));
-        assert!(!confirmation_input_visible(true, true, false, false));
-        assert!(!confirmation_input_visible(true, false, true, false));
-        assert!(!confirmation_input_visible(true, false, false, true));
+    fn conflicted_preview_requires_confirmation_only_when_items_can_move() {
+        assert!(confirmation_input_visible(true, 2, false, false));
+        assert!(!confirmation_input_visible(true, 0, false, false));
+        assert!(!confirmation_input_visible(true, 2, true, false));
+        assert!(!confirmation_input_visible(true, 2, false, true));
+    }
+
+    #[test]
+    fn conflicts_skip_only_conflicted_plans() {
+        let plans = [(false, false), (true, false), (false, true)];
+        let movable = plans
+            .iter()
+            .filter(|(conflict, same_path)| plan_can_move(*conflict, *same_path))
+            .count();
+
+        assert_eq!(movable, 1);
     }
 
     #[test]
@@ -5475,28 +5493,34 @@ mod tests {
     #[test]
     fn gui_event_loop_receives_frames_while_move_worker_is_blocked() {
         let context = egui::Context::default();
-        let (sender, receiver) = mpsc::channel();
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (resume_sender, resume_receiver) = mpsc::channel();
+        let (event_sender, event_receiver) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            let _ = sender.send(MoveWorkerEvent::Progress(MoveProgress {
-                phase: MovePhase::Moving,
-                completed_files: 0,
-                total_files: 1,
-                current_source: Some(PathBuf::from("synthetic.zip")),
-                current_bytes: 1,
-                total_bytes: 10,
-            }));
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            let _ = sender.send(MoveWorkerEvent::Finished(Ok(MoveBatchResult {
-                items: Vec::new(),
-                cancelled: false,
-            })));
+            started_sender.send(()).expect("signal worker start");
+            resume_receiver.recv().expect("resume blocked worker");
+            event_sender
+                .send(MoveWorkerEvent::Progress(MoveProgress {
+                    phase: MovePhase::Moving,
+                    completed_files: 0,
+                    total_files: 1,
+                    current_source: Some(PathBuf::from("synthetic.zip")),
+                    current_bytes: 1,
+                    total_bytes: 10,
+                }))
+                .expect("send progress");
+            event_sender
+                .send(MoveWorkerEvent::Finished(Ok(MoveBatchResult {
+                    items: Vec::new(),
+                    cancelled: false,
+                })))
+                .expect("send result");
         });
 
-        let mut frame_count = 0;
-        let mut progress_received = false;
-        let started = Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(300) {
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("worker started");
+        for _ in 0..10 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -5509,17 +5533,25 @@ mod tests {
                     ui.label("worker responsiveness frame");
                 });
             });
-            frame_count += 1;
-            if receiver
-                .try_iter()
-                .any(|event| matches!(event, MoveWorkerEvent::Progress(_)))
-            {
-                progress_received = true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(matches!(
+                event_receiver.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
         }
+
+        resume_sender.send(()).expect("resume worker");
+        assert!(matches!(
+            event_receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("progress event"),
+            MoveWorkerEvent::Progress(_)
+        ));
+        assert!(matches!(
+            event_receiver
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("finished event"),
+            MoveWorkerEvent::Finished(Ok(_))
+        ));
         worker.join().expect("worker");
-        assert!(frame_count >= 10);
-        assert!(progress_received);
     }
 }

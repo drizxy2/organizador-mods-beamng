@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Ao organizar por categoria, conflitos deixam intactos apenas os itens envolvidos; outros itens sem conflito podem prosseguir pela mesma prévia e confirmação.
+- A prévia informa quantos itens podem ser movidos e exige `SIM` quando o lote contém conflitos, mas oferece apenas fechar se nenhum item for movível.
+
 ## 0.2.5 — 2026-12-02
 
 ### Fixed

@@ -2,6 +2,22 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
+## Organização parcial diante de conflitos — correção local
+- Estado: Implementado (aguardando teste).
+- Feito: prévia lista conflitos; a execução seleciona somente planos sem conflito, deixando cada destino já ocupado ou duplicado sem alteração.
+- Validação: `cargo fmt` e `cargo fmt -- --check` passaram; Clippy offline com `-D warnings` passou após remover a variável não usada `planned_count`; `cargo test --offline` passou (51 testes da biblioteca + 19 da GUI; 70 passaram, 1 benchmark ignorado; doc-tests: 0); build release offline e `git diff --check` passaram.
+- Escopo: testes usam fixtures/caminhos sintéticos; nenhuma GUI/demo foi iniciada e nenhum mod real, journal do usuário ou `db.json` foi acessado. Nenhum asset foi atualizado.
+- Pendente: teste manual do usuário; mudança local não publicada.
+- Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
+
+## Validação local do teste de responsividade — 2026-12-02
+- Estado: Implementado (aguardando teste).
+- Feito: aplicado `cargo fmt`; o teste de responsividade agora segura o worker com canais sincronizados enquanto processa frames, e só libera/consome eventos depois; elimina a dependência dos sleeps para provar que o loop de GUI segue responsivo.
+- Diagnóstico: `--help` do executável v0.2.5 saiu com código 0; uma execução completa anterior teve uma falha temporal nesse teste, que passou cinco execuções isoladas antes da sincronização determinística.
+- Validação: `cargo fmt` e `cargo fmt -- --check` passaram; `cargo clippy --offline -- -D warnings` passou; `cargo test --offline` passou (51 testes da biblioteca + 18 da GUI; 69 passaram, 1 benchmark ignorado; doc-tests: 0); `cargo build --release --offline` passou; `git diff --check` passou; `dist\beamng-mods-v0.2.5.exe --help` saiu com código 0.
+- Escopo: não iniciei GUI nem `--demo`; não acessei mods reais, journal real ou `db.json`. Testes de journal na suíte usam fixtures sintéticas.
+- Pendente: validação manual da interface continua pendente. O dry-run do Notion mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
+
 ## Clareza da prévia — prerelease v0.2.5 publicada
 - Estado: Implementado (aguardando teste); prerelease publicada em https://github.com/drizxy2/organizador-mods-beamng/releases/tag/v0.2.5.
 - Feito: `Organizar por categoria` preserva Ativo/Desativado e escolhe a árvore correspondente; conflitos contam itens bloqueados, dizem que zero serão movidos, escondem o campo `SIM` e oferecem apenas fechar; cada linha separa nome/estado e origem/destino.
