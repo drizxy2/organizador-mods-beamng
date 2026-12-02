@@ -100,6 +100,17 @@ fn action_button(
     )
 }
 
+fn footer_action_row(
+    ui: &mut egui::Ui,
+    add_content: impl FnOnce(&mut egui::Ui),
+) -> (egui::Rect, egui::Vec2) {
+    let output = egui::ScrollArea::horizontal()
+        .id_salt("footer-actions")
+        .auto_shrink([false, true])
+        .show(ui, |ui| ui.horizontal(add_content));
+    (output.inner_rect, output.content_size)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
     Title,
@@ -300,31 +311,221 @@ fn report_reason(entry: &ReportEntry) -> String {
     if item.what_changes.is_empty() {
         reasons.push("nenhuma etiqueta automatica reconhecida".to_owned());
     }
+    if !item.evidence.is_empty() {
+        reasons.push(format!("categoria: {}", item.evidence));
+    }
+    if let Some(folder) = report_folder_category(entry) {
+        if folder != item.category {
+            reasons.push(format!(
+                "pasta '{}' diverge da categoria heuristica '{}'",
+                folder, item.category
+            ));
+        }
+        let expected = expected_tags_for_category(folder);
+        if !expected.is_empty()
+            && !expected
+                .iter()
+                .any(|tag| item.what_changes.iter().any(|label| label == tag))
+        {
+            reasons.push(format!(
+                "pasta '{}' normalmente sugere etiqueta {}",
+                folder,
+                expected.join("/")
+            ));
+        }
+    }
+    let expected = expected_tags_for_category(&item.category);
+    if !expected.is_empty()
+        && !expected
+            .iter()
+            .any(|tag| item.what_changes.iter().any(|label| label == tag))
+    {
+        reasons.push(format!(
+            "categoria '{}' diverge das etiquetas calculadas",
+            item.category
+        ));
+    }
     if reasons.is_empty() {
         reasons.push("sem tags info.json ou caminhos classificaveis".to_owned());
     }
     report_cell(&reasons.join("; "))
 }
 
+fn report_folder_category(entry: &ReportEntry) -> Option<&'static str> {
+    let folder = entry.current_subfolder.rsplit('/').next()?;
+    MANAGED_FOLDERS
+        .iter()
+        .copied()
+        .find(|category| *category == folder)
+}
+
+fn expected_tags_for_category(category: &str) -> &'static [&'static str] {
+    match category {
+        "Veiculos completos" => &["Veículo"],
+        "Configs e carrocerias" => &["Veículo", "Mecânica"],
+        "Pecas e upgrades" => &["Mecânica"],
+        "Mapas" => &["Mapa"],
+        "Graficos" | "Mods de graficos" => &["Gráfico"],
+        "Sons" => &["Som"],
+        "UI-HUD" => &["UI"],
+        "Mecanica-gameplay" => &["Mecânica"],
+        _ => &[],
+    }
+}
+
+fn report_flags(entry: &ReportEntry, is_duplicate: bool) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    let Some(item) = &entry.item else {
+        flags.push("ZIP ilegível");
+        return flags;
+    };
+    if item.what_changes.is_empty() {
+        flags.push("sem etiqueta");
+    }
+    if item.what_changes.len() >= 3 {
+        flags.push("ambíguo (3+ etiquetas)");
+    }
+    if let Some(folder) = report_folder_category(entry) {
+        if folder != item.category {
+            flags.push("divergência pasta/categoria");
+        }
+        let expected = expected_tags_for_category(folder);
+        if !expected.is_empty()
+            && !expected
+                .iter()
+                .any(|tag| item.what_changes.iter().any(|label| label == tag))
+        {
+            flags.push("divergência pasta/etiqueta");
+        }
+    }
+    let expected = expected_tags_for_category(&item.category);
+    if !expected.is_empty()
+        && !expected
+            .iter()
+            .any(|tag| item.what_changes.iter().any(|label| label == tag))
+    {
+        flags.push("divergência categoria/etiqueta");
+    }
+    if is_duplicate {
+        flags.push("duplicado exato");
+    }
+    flags
+}
+
+fn csv_cell(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn render_tag_csv(entries: &[ReportEntry], duplicate_paths: &HashSet<PathBuf>) -> String {
+    let mut csv = String::from(
+        "\"arquivo_zip\",\"pasta_atual\",\"categoria_atual\",\"etiquetas_heuristicas\",\"motivo\",\"sinalizadores\"\n",
+    );
+    for entry in entries {
+        let category = entry
+            .item
+            .as_ref()
+            .map(|item| item.category.as_str())
+            .unwrap_or("—");
+        let labels = entry
+            .item
+            .as_ref()
+            .map(|item| item.what_changes.join("; "))
+            .unwrap_or_default();
+        let flags = report_flags(entry, duplicate_paths.contains(&entry.path)).join("; ");
+        let reason = report_reason(entry);
+        let row = [
+            entry.name.as_str(),
+            entry.current_subfolder.as_str(),
+            category,
+            labels.as_str(),
+            reason.as_str(),
+            flags.as_str(),
+        ];
+        csv.push_str(
+            &row.iter()
+                .map(|value| csv_cell(value))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push('\n');
+    }
+    csv
+}
+
 fn render_tag_report(entries: &[ReportEntry]) -> String {
     let mut report = String::new();
     report.push_str("Relatorio de etiquetas BeamNG.drive\n");
     report.push_str("Somente leitura; os ZIPs nao foram extraidos nem executados.\n\n");
+    let inspected_count = entries.iter().filter(|entry| entry.item.is_some()).count();
+    let unlabelled_count = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .item
+                .as_ref()
+                .is_none_or(|item| item.what_changes.is_empty())
+        })
+        .count();
+    let ambiguous_count = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .item
+                .as_ref()
+                .is_some_and(|item| item.what_changes.len() >= 3)
+        })
+        .count();
+    let duplicate_groups = duplicate_groups(
+        &entries
+            .iter()
+            .filter_map(|entry| entry.item.clone())
+            .collect::<Vec<_>>(),
+    );
+    let duplicate_paths: HashSet<_> = duplicate_groups.iter().flatten().cloned().collect();
+    let folder_divergence_count = entries
+        .iter()
+        .filter(|entry| {
+            report_flags(entry, duplicate_paths.contains(&entry.path))
+                .iter()
+                .any(|flag| {
+                    flag.starts_with("divergência pasta/") || flag == &"divergência pasta/categoria"
+                })
+        })
+        .count();
+    report.push_str(&format!(
+        "RESUMO\nZIPs: {} | inspecionados: {} | ilegiveis: {} | sem etiqueta: {} | ambiguos (3+ etiquetas): {} | divergencias pasta/categoria/etiqueta: {} | grupos duplicados exatos: {} | arquivos duplicados: {}\n\n",
+        entries.len(),
+        inspected_count,
+        entries.len().saturating_sub(inspected_count),
+        unlabelled_count,
+        ambiguous_count,
+        folder_divergence_count,
+        duplicate_groups.len(),
+        duplicate_paths.len()
+    ));
     report.push_str("ARQUIVOS\n");
-    report.push_str("arquivo.zip | subpasta atual | etiquetas | motivo\n");
+    report.push_str("arquivo.zip | pasta atual | categoria atual | etiquetas heuristicas | motivo | sinalizadores\n");
     for entry in entries {
+        let category = entry
+            .item
+            .as_ref()
+            .map(|item| item.category.as_str())
+            .unwrap_or("—");
         let labels = entry
             .item
             .as_ref()
             .map(|item| item.what_changes.join(", "))
             .filter(|labels| !labels.is_empty())
             .unwrap_or_else(|| "Sem etiquetas".to_owned());
+        let flags = report_flags(entry, duplicate_paths.contains(&entry.path)).join(", ");
         report.push_str(&format!(
-            "{} | {} | {} | {}\n",
+            "{} | {} | {} | {} | {} | {}\n",
             report_cell(&entry.name),
             report_cell(&entry.current_subfolder),
+            report_cell(category),
             report_cell(&labels),
-            report_reason(entry)
+            report_reason(entry),
+            report_cell(&flags)
         ));
     }
 
@@ -389,11 +590,6 @@ fn render_tag_report(entries: &[ReportEntry]) -> String {
     }
 
     report.push_str("\nDUPLICADOS EXATOS\n");
-    let inspected: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| entry.item.clone())
-        .collect();
-    let duplicate_groups = duplicate_groups(&inspected);
     if duplicate_groups.is_empty() {
         report.push_str("Nenhum.\n");
     } else {
@@ -463,15 +659,35 @@ fn write_recursive_tag_report(args: &Args) -> Result<(), String> {
     let output = std::env::current_dir()
         .map_err(|error| error.to_string())?
         .join("report-etiquetas.txt");
+    let csv_output = output.with_extension("csv");
     if !output_is_outside_tree(&output, active)? {
         return Err("O relatorio nao pode ser escrito dentro da pasta ativa.".to_owned());
+    }
+    if !output_is_outside_tree(&csv_output, active)? {
+        return Err("O CSV nao pode ser escrito dentro da pasta ativa.".to_owned());
     }
     if disabled.is_dir() && !output_is_outside_tree(&output, &disabled)? {
         return Err("O relatorio nao pode ser escrito dentro de mods-desativados.".to_owned());
     }
+    if disabled.is_dir() && !output_is_outside_tree(&csv_output, &disabled)? {
+        return Err("O CSV nao pode ser escrito dentro de mods-desativados.".to_owned());
+    }
+    if output.exists() || csv_output.exists() {
+        return Err(
+            "Os arquivos report-etiquetas.txt/CSV ja existem; nenhum foi sobrescrito.".to_owned(),
+        );
+    }
     let candidates = collect_recursive_zip_candidates(active, &disabled)?;
     let entries = inspect_report_candidates(candidates);
     let report = render_tag_report(&entries);
+    let duplicate_groups = duplicate_groups(
+        &entries
+            .iter()
+            .filter_map(|entry| entry.item.clone())
+            .collect::<Vec<_>>(),
+    );
+    let duplicate_paths: HashSet<_> = duplicate_groups.iter().flatten().cloned().collect();
+    let csv = render_tag_csv(&entries, &duplicate_paths);
     let mut output_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -480,8 +696,19 @@ fn write_recursive_tag_report(args: &Args) -> Result<(), String> {
     output_file
         .write_all(report.as_bytes())
         .map_err(|error| format!("Nao foi possivel escrever '{}': {error}", output.display()))?;
+    let mut csv_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&csv_output)
+        .map_err(|error| format!("Nao foi possivel criar '{}': {error}", csv_output.display()))?;
+    csv_file.write_all(csv.as_bytes()).map_err(|error| {
+        format!(
+            "Nao foi possivel escrever '{}': {error}",
+            csv_output.display()
+        )
+    })?;
     println!(
-        "Relatorio criado: {} ({} ZIPs)",
+        "Relatorio e CSV criados em: {} ({} ZIPs)",
         output.display(),
         entries.len()
     );
@@ -2866,7 +3093,7 @@ impl eframe::App for ManagerApp {
             )
             .show(context, |ui| {
             ui.style_mut().visuals.override_text_color = Some(FOOTER_TEXT);
-            ui.horizontal_wrapped(|ui| {
+            footer_action_row(ui, |ui| {
                 let selected_count = self
                     .items
                     .iter()
@@ -3038,13 +3265,18 @@ impl eframe::App for ManagerApp {
             egui::CollapsingHeader::new("Resumo por grupo")
                 .default_open(false)
                 .show(ui, |ui| {
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (group, active, disabled) in self.visible_group_counts() {
-                                ui.label(format!("{group}: {active} ativos / {disabled} desativados"));
-                            }
+                    egui::ScrollArea::vertical()
+                        .id_salt("footer-group-summary")
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::horizontal().show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (group, active, disabled) in self.visible_group_counts() {
+                                        ui.label(format!("{group}: {active} ativos / {disabled} desativados"));
+                                    }
+                                });
+                            });
                         });
-                    });
                 });
         });
         let mut manual_tag_update: Option<(PathBuf, Option<Vec<String>>)> = None;
@@ -3794,6 +4026,39 @@ mod tests {
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn footer_actions_remain_bounded_and_scroll_horizontally_at_minimum_width() {
+        let context = egui::Context::default();
+        let mut action_row_rect = egui::Rect::NOTHING;
+        let mut content_width = 0.0;
+        let mut central_height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1_000.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let _ = context.run(input, |context| {
+            egui::TopBottomPanel::bottom("footer-layout-test").show(context, |ui| {
+                let (rect, content_size) = footer_action_row(ui, |ui| {
+                    for index in 0..10 {
+                        ui.add_sized([130.0, 30.0], egui::Button::new(format!("Action {index}")));
+                    }
+                });
+                action_row_rect = rect;
+                content_width = content_size.x;
+            });
+            egui::CentralPanel::default().show(context, |ui| {
+                central_height = ui.available_height();
+            });
+        });
+
+        assert!(action_row_rect.height() <= 50.0);
+        assert!(content_width > action_row_rect.width());
+        assert!(central_height > 500.0);
+    }
+
     fn temp_dir() -> PathBuf {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".test-work")
@@ -3864,17 +4129,31 @@ mod tests {
         .expect("duplicate source");
         let active_duplicate = active.join("nested").join("duplicate.zip");
         let disabled_duplicate = disabled.join("nested").join("duplicate.zip");
+        let tagged_in_graphics = active.join("Graficos").join("wheel, check.zip");
         std::fs::create_dir_all(active_duplicate.parent().expect("active parent"))
             .expect("active directory");
         std::fs::create_dir_all(disabled_duplicate.parent().expect("disabled parent"))
             .expect("disabled directory");
+        std::fs::create_dir_all(tagged_in_graphics.parent().expect("graphics parent"))
+            .expect("graphics directory");
         std::fs::copy(&duplicate_source, &active_duplicate).expect("active duplicate");
         std::fs::copy(&duplicate_source, &disabled_duplicate).expect("disabled duplicate");
         std::fs::write(active.join("unreadable.zip"), b"not a zip").expect("invalid archive");
+        create_zip(
+            &tagged_in_graphics,
+            &[
+                (
+                    "mod_info/test/info.json",
+                    br#"{"tags":["UI \"HUD\"","vehicle","mechanics"]}"#,
+                ),
+                ("levels/demo/main.level.json", b"fixture"),
+            ],
+        )
+        .expect("tagged archive in divergent folder");
 
         let candidates =
             collect_recursive_zip_candidates(&active, &disabled).expect("recursive candidates");
-        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates.len(), 4);
         let entries = inspect_report_candidates(candidates);
         assert!(entries
             .iter()
@@ -3888,6 +4167,25 @@ mod tests {
         assert!(report.contains("ZIP ilegivel:"));
         assert!(report.contains("DUPLICADOS EXATOS"));
         assert!(report.contains("duplicate.zip ("));
+        assert!(report.contains("categoria atual"));
+        assert!(report.contains("divergência pasta/etiqueta"));
+
+        let duplicate_paths: HashSet<_> = duplicate_groups(
+            &entries
+                .iter()
+                .filter_map(|entry| entry.item.clone())
+                .collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        let csv = render_tag_csv(&entries, &duplicate_paths);
+        assert!(csv.contains("\"arquivo_zip\",\"pasta_atual\",\"categoria_atual\""));
+        assert!(csv.contains("\"wheel, check.zip\""));
+        assert!(csv.contains("UI \"\"HUD\"\""));
+        assert!(csv.contains("duplicado exato"));
+        assert!(csv.contains("ambíguo (3+ etiquetas)"), "{csv}");
+        assert!(csv.contains("divergência pasta/etiqueta"));
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

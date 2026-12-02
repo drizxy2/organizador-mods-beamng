@@ -743,6 +743,7 @@ fn read_info_json<R: Read + Seek>(
 fn is_classification_path(path: &str) -> bool {
     path.starts_with("ui/")
         || path.starts_with("lua/ge/extensions/ui/")
+        || path.starts_with("lua/common/")
         || path.starts_with("levels/")
         || path.starts_with("gameplay/")
         || path.starts_with("lua/vehicle/powertrain/")
@@ -987,6 +988,7 @@ fn append_dependency_values(value: &Value, output: &mut Vec<String>) {
 fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
     let mut metadata_labels = HashSet::new();
     let mut library_signal = false;
+    let mut explicit_library_tag = false;
     for tag in &metadata.tags {
         let value = tag.to_lowercase();
         let tokens = words(&value);
@@ -1013,7 +1015,7 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                 .any(|needle| tokens.iter().any(|token| token == needle))
             {
                 if label == "Biblioteca" {
-                    library_signal = true;
+                    explicit_library_tag = true;
                 } else {
                     metadata_labels.insert(label);
                 }
@@ -1056,10 +1058,10 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                 || path.starts_with("gameplay/")
                 || (path.starts_with("vehicles/")
                     && path.ends_with(".jbeam")
-                    && path
-                        .split('/')
-                        .nth(1)
-                        .is_some_and(|folder| folder != "common" && is_base_vehicle_folder(folder)))
+                    && path.split('/').nth(1).is_some_and(|folder| {
+                        (folder != "common" && is_base_vehicle_folder(folder))
+                            || (folder == "common" && !explicit_library_tag)
+                    }))
         });
     let has_ui = metadata_labels.contains("UI")
         || paths
@@ -1085,9 +1087,7 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                     .iter()
                     .any(|suffix| path.ends_with(suffix))
         });
-    library_signal |= paths
-        .iter()
-        .any(|path| path.starts_with("vehicles/common/") || path.starts_with("lua/common/"));
+    library_signal |= paths.iter().any(|path| path.starts_with("lua/common/"));
     let bundled_vehicle_or_map_assets = has_vehicle_folder || has_map;
     let mut labels = HashSet::new();
     if has_map {
@@ -1109,7 +1109,7 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
         labels.insert("Som");
     }
     let has_own_content = !labels.is_empty();
-    if (library_signal || metadata_labels.contains("Biblioteca")) && !has_own_content {
+    if (library_signal || explicit_library_tag) && !has_own_content {
         labels.insert("Biblioteca");
     }
     WHAT_CHANGES_TAGS
@@ -1392,6 +1392,12 @@ fn classify(base_name: &str, entry_paths: &[String], metadata: &Metadata) -> (St
                 .any(|suffix| path.ends_with(suffix))
     });
     let has_vehicles = paths.iter().any(|path| path.starts_with("vehicles/"));
+    let has_only_shared_vehicle_parts = vehicle_folders.iter().all(|folder| folder == "common")
+        && vehicle_folders.contains("common")
+        && paths.iter().any(|path| {
+            path.starts_with("vehicles/common/")
+                && (path.ends_with(".jbeam") || path.ends_with(".dae"))
+        });
     let has_configs = paths.iter().any(|path| path.ends_with(".pc"));
     let short_lower = short.to_lowercase();
     let all_lower = all.to_lowercase();
@@ -1529,6 +1535,12 @@ fn classify(base_name: &str, entry_paths: &[String], metadata: &Metadata) -> (St
         return category(
             "Configs e carrocerias",
             "Encontrados arquivos .pc de configuracao de veiculo.",
+        );
+    }
+    if has_only_shared_vehicle_parts {
+        return category(
+            "Pecas e upgrades",
+            "Encontrados arquivos de pecas em vehicles/common sem conteudo de veiculo proprio.",
         );
     }
     if !has_vehicles
@@ -2121,6 +2133,41 @@ mod tests {
         .expect("shared library zip");
         let library_item = inspect_mod(&shared_library).expect("inspect shared library");
         assert_eq!(library_item.what_changes, ["Biblioteca"]);
+
+        let common_vehicle_part = root.join("common-vehicle-part.zip");
+        create_zip(
+            &common_vehicle_part,
+            &[("vehicles/common/wheels/wheel.jbeam", b"part")],
+        )
+        .expect("common vehicle part zip");
+        let common_part_item =
+            inspect_mod(&common_vehicle_part).expect("inspect common vehicle part");
+        assert_eq!(common_part_item.what_changes, ["Mecânica"]);
+
+        let shared_api = root.join("shared-api.zip");
+        create_zip(&shared_api, &[("lua/common/shared_api.lua", b"shared api")])
+            .expect("shared API zip");
+        let shared_api_item = inspect_mod(&shared_api).expect("inspect shared API");
+        assert_eq!(shared_api_item.what_changes, ["Biblioteca"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn shared_vehicle_parts_are_not_classified_as_complete_vehicles() {
+        let root = temp_dir();
+        let archive = root.join("pickup-wheel-pack.zip");
+        create_zip(
+            &archive,
+            &[(
+                "vehicles/common/wheels/pickup-wheel.jbeam",
+                b"shared vehicle part",
+            )],
+        )
+        .expect("shared vehicle part zip");
+
+        let item = inspect_mod(&archive).expect("inspect shared vehicle part");
+        assert_eq!(item.category, "Pecas e upgrades");
+        assert_eq!(item.what_changes, ["Mecânica"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

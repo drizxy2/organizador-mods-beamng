@@ -1,6 +1,20 @@
 # Status — Organizador de MODS
 
-**Estado do projeto: Em testes**
+**Estado do projeto: Implementado (aguardando teste)**
+
+## Release candidate 0.2.0-rc.1 — 2026-12-01
+- Estado desta entrega: Implementado (aguardando teste); sem tag estável.
+- Versão SemVer: `0.2.0-rc.1`, por incluir o relatório CSV/texto e ajustes de interface/classificação compatíveis; a revisão de heurística e o E2E real ainda exigem validação.
+- Corrigida a barra inferior: a linha de ações agora rola horizontalmente e o resumo por grupo tem altura limitada. Causa: a linha `horizontal_wrapped` expandia o painel inferior em várias linhas e podia comprimir a área da lista.
+- Corrigida a etiqueta Biblioteca: `vehicles/common/` sozinho não é evidência de biblioteca; peças `.jbeam` compartilhadas recebem Mecânica. Causa: qualquer caminho comum era tratado como sinal de biblioteca, embora o jogo use essa pasta também para peças normais.
+- Relatório somente leitura: `docs/report-etiquetas.csv` e `docs/report-etiquetas.txt`; 193 ZIPs inspecionados, 0 ilegíveis, 11 sem etiqueta, 5 ambíguos, 16 grupos/32 arquivos duplicados exatos. O CSV sinaliza divergências de pasta/categoria/etiqueta. Não houve alteração nos ZIPs originais nem leitura de `db.json`.
+- Validação: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou; `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou; `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (37 testes da biblioteca + 9 da GUI); `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
+- WhatIf: `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml what_if_does_not_create_destination_or_move_source` — esperado: manter origem e não criar destino; resultado: 1 teste passou.
+- Fixture descartável: 17 cópias de ZIPs reais; 16 cópias em categorias foram desativadas/reativadas sem alterar bytes, o conflito de destino duplicado preservou ambas as cópias e marcadores locais de `db.json`, `repo` e `unpacked` permaneceram intactos. Os 17 originais foram verificados por SHA-256 contra as cópias; fixture removida depois.
+- Artefatos verificados: `dist\beamng-mods-v0.2.0-rc.1.exe` (SHA-256 `D2CFBD575692FA31501EF450A327B27040FEDFD3B6AFC4EC3052F86DEC229E7C`) e `dist\beamng-mods-v0.2.0-rc.1-win64.zip` (somente executável, `README-uso.txt` e `CHANGELOG.md`).
+- Pendente: conferência manual dos sinalizadores do relatório e teste E2E com o BeamNG real; nenhum teste real do jogo foi executado.
+- Notion: dry-run do projeto após esta atualização mostrou 0 alterações de checklist; sync live não executado porque a regra exige uma alteração planejada real.
+- Git: nenhum commit/tag RC criado. Na inspeção final havia alterações de usuário preexistentes e caminhos protegidos staged fora desta tarefa; o índice não foi alterado para evitar incluí-los.
 
 ## Milestone 1: Versão PowerShell
 - [x] 🤖 Script [organizar-mods-beamng.ps1](organizar-mods-beamng.ps1) com GUI WinForms
@@ -24,7 +38,7 @@
 
 ## Próximos milestones pendentes
 - [ ] 👤 Relatório de etiquetas nos 193 mods reais e conferência da heurística
-- [ ] 🤖 Correções da barra inferior e da etiqueta Biblioteca
+- [x] 🤖 Correções da barra inferior e da etiqueta Biblioteca
 - [ ] 👤 Teste E2E com o BeamNG real
 
 ## Verificação da regra permanente — 2026-11-30
