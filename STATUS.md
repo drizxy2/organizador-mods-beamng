@@ -2,15 +2,15 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
-## Correções da GUI — v0.2.4 preparada para publicação
-- Estado: Implementado (aguardando teste); assets Windows criados e verificados, publicação GitHub ainda pendente.
+## Correções da GUI — prerelease v0.2.4 publicada
+- Estado: Implementado (aguardando teste); prerelease publicada em https://github.com/drizxy2/organizador-mods-beamng/releases/tag/v0.2.4.
 - Feito: relatório de journal agora aparece somente para operações incompletas e pode ser dispensado; journals concluídos não geram aviso na inicialização.
 - Feito: estados desconhecidos no journal continuam marcados para revisão e não desaparecem com o novo filtro.
 - Feito: executável release Windows usa subsistema GUI, sem janela de console extra; comandos chamados de um terminal tentam conectar-se ao console pai para preservar saída.
 - Escopo de validação: testes unitários sintéticos e `--help`; a GUI não foi iniciada contra os caminhos da captura, e pasta real de mods/`db.json` não foram acessados.
 - Validação automatizada: fmt, Clippy offline (`-D warnings`), 67 testes (1 benchmark ignorado), build release offline, `--help` visível no terminal e PE subsystem 2 passaram; `git diff --check` passou.
-- Assets preparados: `dist\beamng-mods-v0.2.4.exe` (6.692.352 bytes; SHA-256 `fcf91d8ac92a208154c8fe44e44a3d1a0b516ec7609bdd12ea1cad52a6d05772`) e `dist\beamng-mods-v0.2.4-win64.zip` (3.062.377 bytes; SHA-256 `ceb6bfc0b4a2c9098a7b73565be311f3b828f03600b1ba48d028a2a120b1ecb2`). Ambos conferem com `dist\SHA256SUMS.txt`; o ZIP contém `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz.
-- Pendente: validar manualmente a abertura da GUI release em `--demo`; a v0.2.4 será publicada como prerelease, sem marcar estável.
+- Assets publicados: `beamng-mods-v0.2.4.exe` (6.692.352 bytes; SHA-256 `fcf91d8ac92a208154c8fe44e44a3d1a0b516ec7609bdd12ea1cad52a6d05772`) e `beamng-mods-v0.2.4-win64.zip` (3.062.377 bytes; SHA-256 `ceb6bfc0b4a2c9098a7b73565be311f3b828f03600b1ba48d028a2a120b1ecb2`); ambos conferem com `SHA256SUMS.txt`. O ZIP contém `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz.
+- Pendente: validar manualmente a abertura da GUI release em `--demo`; esta versão continua prerelease, sem marcar estável.
 - Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live bloqueado por não haver alteração planejada real.
 
 ## Reformulação da GUI Rust — 2026-12-02
