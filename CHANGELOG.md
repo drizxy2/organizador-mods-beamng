@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+## 0.2.6 — 2026-12-02
+
 ### Changed
 - Ao organizar por categoria, conflitos deixam intactos apenas os itens envolvidos; outros itens sem conflito podem prosseguir pela mesma prévia e confirmação.
 - A prévia informa quantos itens podem ser movidos e exige `SIM` quando o lote contém conflitos, mas oferece apenas fechar se nenhum item for movível.
+- O modal separa prévia e resultado, destaca status e motivos dos conflitos e apresenta contagens finais de itens movidos, conflitos ignorados e falhas.
+
+### Validation
+- Formatação, Clippy (`-D warnings`), 71 testes (1 benchmark ignorado), build release offline e `git diff --check` passaram.
+- A publicação permanece prerelease até validação no jogo real; nenhum arquivo real de mods ou `db.json` foi acessado.
 
 ## 0.2.5 — 2026-12-02
 

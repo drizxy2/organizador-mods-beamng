@@ -46,6 +46,10 @@ const ACTION_GREEN: Color32 = Color32::from_rgb(76, 175, 80);
 const ACTION_CORAL: Color32 = Color32::from_rgb(229, 115, 115);
 const ACTION_SLATE: Color32 = Color32::from_rgb(84, 110, 122);
 const ACTION_SECONDARY: Color32 = Color32::from_rgb(241, 245, 249);
+const PREVIEW_READY: Color32 = Color32::from_rgb(134, 239, 172);
+const PREVIEW_CONFLICT: Color32 = Color32::from_rgb(253, 186, 116);
+const PREVIEW_FAILURE: Color32 = Color32::from_rgb(252, 165, 165);
+const PREVIEW_NEUTRAL: Color32 = Color32::from_rgb(203, 213, 225);
 const PLACEHOLDER_BACKGROUND: Color32 = Color32::from_rgb(226, 232, 240);
 const MAX_THUMBNAIL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
@@ -1338,6 +1342,7 @@ struct ManagerApp {
     operation_cancel: Option<Arc<AtomicBool>>,
     operation_progress: Option<MoveProgress>,
     operation_summary: Option<String>,
+    operation_result: Option<OperationResultSummary>,
     journal_inspections: Vec<JournalInspection>,
     journal_report_open: bool,
     journal_report_error: Option<String>,
@@ -1422,6 +1427,7 @@ impl ManagerApp {
             operation_cancel: None,
             operation_progress: None,
             operation_summary: None,
+            operation_result: None,
             journal_inspections,
             journal_report_open,
             journal_report_error,
@@ -2384,16 +2390,18 @@ impl ManagerApp {
             let same_path = item.path.to_string_lossy().to_lowercase()
                 == destination.to_string_lossy().to_lowercase();
             let preexisting = !same_path && destination.exists();
-            let selected_conflict = duplicate_names
-                .contains(&destination_conflict_key(&destination))
-                || conflicts.contains(&item.path);
-            let conflict = preexisting || selected_conflict;
+            let selected_conflict =
+                duplicate_names.contains(&destination_conflict_key(&destination));
+            let source_conflict = conflicts.contains(&item.path);
+            let conflict = preexisting || selected_conflict || source_conflict;
             let status = if same_path {
                 "Ja esta nesse estado".to_owned()
             } else if preexisting {
-                "Conflito: sem alteracao".to_owned()
+                "Conflito: já existe um arquivo com o mesmo nome no destino".to_owned()
             } else if selected_conflict {
-                "Conflito entre selecionados: sem alteracao".to_owned()
+                "Conflito: mais de um item aponta para o mesmo destino".to_owned()
+            } else if source_conflict {
+                "Conflito: cópias com o mesmo nome disputam o destino".to_owned()
             } else if self.args.what_if {
                 "WHATIF: simular movimento".to_owned()
             } else {
@@ -2415,6 +2423,7 @@ impl ManagerApp {
         );
         self.operation_progress = None;
         self.operation_summary = None;
+        self.operation_result = None;
         self.preview = Some(PreviewState {
             title,
             plans,
@@ -2479,6 +2488,7 @@ impl ManagerApp {
         self.operation_receiver = Some(receiver);
         self.operation_cancel = Some(cancel);
         self.operation_progress = None;
+        self.operation_result = None;
         self.operation_summary = Some("Preparando a operação…".to_owned());
     }
 
@@ -2498,10 +2508,17 @@ impl ManagerApp {
                     finished = true;
                     match result {
                         Ok(result) => {
-                            let mut moved_count = 0;
-                            let mut failed_count = 0;
-                            let mut cancelled_count = 0;
-                            let mut not_attempted_count = 0;
+                            let ignored_conflicts = self
+                                .preview
+                                .as_ref()
+                                .map(|preview| {
+                                    preview.plans.iter().filter(|plan| plan.conflict).count()
+                                })
+                                .unwrap_or_default();
+                            let mut final_result = summarize_move_outcomes(
+                                ignored_conflicts,
+                                result.items.iter().map(|item| &item.outcome),
+                            );
                             if let Some(preview) = self.preview.as_mut() {
                                 for item_result in result.items {
                                     if let Some(plan) = preview
@@ -2511,7 +2528,6 @@ impl ManagerApp {
                                     {
                                         match item_result.outcome {
                                             MoveOutcome::Moved => {
-                                                moved_count += 1;
                                                 plan.status = "Movido".to_owned();
                                                 moved.push((
                                                     item_result.source,
@@ -2519,44 +2535,60 @@ impl ManagerApp {
                                                 ));
                                             }
                                             MoveOutcome::Failed(error) => {
-                                                failed_count += 1;
                                                 plan.status = format!("Falha: {error}");
                                             }
                                             MoveOutcome::Cancelled => {
-                                                cancelled_count += 1;
                                                 plan.status =
                                                     "Cancelado antes deste arquivo".to_owned();
                                             }
                                             MoveOutcome::NotAttempted => {
-                                                not_attempted_count += 1;
                                                 plan.status =
-                                                    "Nao tentado: operacao interrompida".to_owned();
+                                                    "Não tentado: operação interrompida".to_owned();
                                             }
                                         }
                                     }
                                 }
                             }
-                            self.operation_summary = Some(format!(
-                                "{} movidos | {} falharam | {} cancelados | {} nao tentados{}",
-                                moved_count,
-                                failed_count,
-                                cancelled_count,
-                                not_attempted_count,
-                                if result.cancelled {
-                                    " | cancelamento solicitado"
-                                } else {
-                                    ""
-                                }
-                            ));
+                            if result.cancelled {
+                                final_result.detail = Some(
+                                    "Cancelamento solicitado; itens restantes não foram movidos."
+                                        .to_owned(),
+                                );
+                            }
+                            self.operation_summary =
+                                Some(operation_result_summary_text(&final_result));
+                            self.operation_result = Some(final_result);
                         }
                         Err(error) => {
+                            let (ignored_conflicts, movable_count) = self
+                                .preview
+                                .as_ref()
+                                .map(|preview| {
+                                    (
+                                        preview.plans.iter().filter(|plan| plan.conflict).count(),
+                                        preview
+                                            .plans
+                                            .iter()
+                                            .filter(|plan| {
+                                                plan_can_move(plan.conflict, plan.same_path)
+                                            })
+                                            .count(),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let final_result = OperationResultSummary {
+                                ignored_conflicts,
+                                failed: movable_count,
+                                detail: Some(format!("Pré-validação interrompida: {error}")),
+                                ..OperationResultSummary::default()
+                            };
                             self.operation_summary =
-                                Some(format!("Pré-validação interrompida: {error}"));
+                                Some(operation_result_summary_text(&final_result));
+                            self.operation_result = Some(final_result);
                             if let Some(preview) = self.preview.as_mut() {
                                 for plan in &mut preview.plans {
-                                    if !plan.same_path {
-                                        plan.status =
-                                            "Sem alteracao: pre-validacao falhou".to_owned();
+                                    if plan_can_move(plan.conflict, plan.same_path) {
+                                        plan.status = format!("Falha na pré-validação: {error}");
                                     }
                                 }
                             }
@@ -2571,10 +2603,16 @@ impl ManagerApp {
             self.close_guard.finish_operation();
             if !moved.is_empty() {
                 if let Err(error) = self.remap_moved_overrides(&moved) {
+                    let detail = format!(
+                        "Arquivos movidos, mas falhou ao atualizar correções manuais: {error}"
+                    );
                     self.operation_summary = Some(format!(
-                        "{}; arquivos movidos, mas falhou ao atualizar correcoes manuais: {error}",
+                        "{} | {detail}",
                         self.operation_summary.as_deref().unwrap_or_default()
                     ));
+                    if let Some(result) = self.operation_result.as_mut() {
+                        result.detail = Some(detail);
+                    }
                 }
                 if self.active_directory.is_some() {
                     self.begin_scan();
@@ -2744,9 +2782,45 @@ struct PreviewState {
     confirmation_required: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OperationResultSummary {
+    moved: usize,
+    ignored_conflicts: usize,
+    failed: usize,
+    cancelled: usize,
+    not_attempted: usize,
+    detail: Option<String>,
+}
+
 enum MoveWorkerEvent {
     Progress(MoveProgress),
     Finished(Result<MoveBatchResult, String>),
+}
+
+fn summarize_move_outcomes<'a>(
+    ignored_conflicts: usize,
+    outcomes: impl IntoIterator<Item = &'a MoveOutcome>,
+) -> OperationResultSummary {
+    let mut summary = OperationResultSummary {
+        ignored_conflicts,
+        ..OperationResultSummary::default()
+    };
+    for outcome in outcomes {
+        match outcome {
+            MoveOutcome::Moved => summary.moved += 1,
+            MoveOutcome::Failed(_) => summary.failed += 1,
+            MoveOutcome::Cancelled => summary.cancelled += 1,
+            MoveOutcome::NotAttempted => summary.not_attempted += 1,
+        }
+    }
+    summary
+}
+
+fn operation_result_summary_text(summary: &OperationResultSummary) -> String {
+    format!(
+        "{} movidos | {} ignorados por conflito | {} falhas",
+        summary.moved, summary.ignored_conflicts, summary.failed
+    )
 }
 
 fn collect_zip_candidates(active: &Path, disabled: &Path) -> (Vec<ScanCandidate>, Vec<String>) {
@@ -4329,6 +4403,7 @@ impl eframe::App for ManagerApp {
             let mut confirm = false;
             let mut close_requested = false;
             let operation_active = self.operation_receiver.is_some();
+            let operation_finished = !operation_active && self.operation_result.is_some();
             if !operation_active && context.input(|input| input.key_pressed(egui::Key::Escape)) {
                 close_requested = true;
             }
@@ -4349,7 +4424,11 @@ impl eframe::App for ManagerApp {
                         egui::Sense::click(),
                     );
                 });
-            egui::Window::new("Prévia da movimentação")
+            egui::Window::new(if operation_finished {
+                "Movimentação concluída"
+            } else {
+                "Prévia da movimentação"
+            })
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .collapsible(false)
@@ -4359,7 +4438,6 @@ impl eframe::App for ManagerApp {
                     ui.set_min_width(760.0);
                     ui.heading(&preview.title);
                     let conflict_count = preview.plans.iter().filter(|plan| plan.conflict).count();
-                    let has_conflicts = conflict_count > 0;
                     let movable_count = preview
                         .plans
                         .iter()
@@ -4371,31 +4449,98 @@ impl eframe::App for ManagerApp {
                         .filter(|plan| plan_can_move(plan.conflict, plan.same_path))
                         .map(|plan| plan.item.size_bytes)
                         .sum();
-                    ui.label(format!(
-                        "{movable_count} item(ns) sem conflito para mover · tamanho total {}",
-                        format_size(total_bytes)
-                    ));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.")
-                                .color(STATE_REVIEW),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(
-                        "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
-                    );
-                    if let Some(summary) = &self.operation_summary {
-                        ui.separator();
-                        let is_error = ["erro", "falha", "bloqueado", "conflito"]
-                            .iter()
-                            .any(|needle| summary.to_lowercase().contains(needle));
-                        ui.colored_label(
-                            if is_error { STATE_IGNORED } else { ACTION_GREEN },
-                            summary,
-                        );
+                    if operation_finished {
+                        if let Some(result) = &self.operation_result {
+                            ui.horizontal_wrapped(|ui| {
+                                status_badge(
+                                    ui,
+                                    &format!("{} Movidos", result.moved),
+                                    PREVIEW_READY,
+                                    Color32::from_rgb(35, 75, 58),
+                                );
+                                status_badge(
+                                    ui,
+                                    &format!(
+                                        "{} Ignorados por conflito",
+                                        result.ignored_conflicts
+                                    ),
+                                    PREVIEW_CONFLICT,
+                                    Color32::from_rgb(74, 52, 31),
+                                );
+                                status_badge(
+                                    ui,
+                                    &format!("{} Falhas", result.failed),
+                                    PREVIEW_FAILURE,
+                                    Color32::from_rgb(76, 39, 43),
+                                );
+                            });
+                            if result.cancelled > 0 || result.not_attempted > 0 {
+                                ui.small(format!(
+                                    "{} cancelados · {} não tentados",
+                                    result.cancelled, result.not_attempted
+                                ));
+                            }
+                            if let Some(detail) = &result.detail {
+                                ui.colored_label(
+                                    if result.failed > 0 {
+                                        PREVIEW_FAILURE
+                                    } else {
+                                        PREVIEW_CONFLICT
+                                    },
+                                    detail,
+                                );
+                            }
+                        }
+                    } else {
+                        let ready_label = if self.args.what_if {
+                            format!("{movable_count} Simulados")
+                        } else {
+                            format!("{movable_count} Prontos para mover")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            status_badge(
+                                ui,
+                                &ready_label,
+                                PREVIEW_READY,
+                                Color32::from_rgb(35, 75, 58),
+                            );
+                            status_badge(
+                                ui,
+                                &format!("{conflict_count} Conflitos (ignorados)"),
+                                PREVIEW_CONFLICT,
+                                Color32::from_rgb(74, 52, 31),
+                            );
+                            status_badge(
+                                ui,
+                                &format!("Tamanho: {}", format_size(total_bytes)),
+                                PREVIEW_NEUTRAL,
+                                Color32::from_rgb(54, 63, 70),
+                            );
+                        });
                     }
-                    if let Some(progress) = &self.operation_progress {
+                    let warning = egui::Frame::default()
+                        .fill(Color32::from_rgba_unmultiplied(160, 110, 30, 75))
+                        .stroke(egui::Stroke::new(1.0_f32, CONTROL_BORDER))
+                        .rounding(egui::Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(DUPLICATE_ACCENT, "⚠");
+                                ui.label(
+                                    "Feche o BeamNG.drive e faça backup do db.json antes de mover.",
+                                );
+                            });
+                        });
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            warning.response.rect.left_top(),
+                            egui::vec2(4.0, warning.response.rect.height()),
+                        ),
+                        0.0,
+                        DUPLICATE_ACCENT,
+                    );
+                    if operation_active {
+                        if let Some(progress) = &self.operation_progress {
                         let phase = match progress.phase {
                             beamng_mods::MovePhase::Validating => "Validando",
                             beamng_mods::MovePhase::Moving => "Movendo",
@@ -4418,24 +4563,15 @@ impl eframe::App for ManagerApp {
                         if let Some(path) = &progress.current_source {
                             ui.small(path.display().to_string());
                         }
+                        } else {
+                            ui.small("Preparando a movimentação…");
+                        }
                     }
                     if self.args.what_if {
                         ui.colored_label(
                             STATE_REVIEW,
                             "WhatIf: nenhuma pasta ou arquivo será alterado.",
                         );
-                    }
-                    if has_conflicts {
-                        let message = if movable_count == 0 {
-                            format!(
-                                "{conflict_count} conflito(s); nenhum item pode ser movido. Os itens em conflito ficam intactos. Resolva-os e gere outra prévia."
-                            )
-                        } else {
-                            format!(
-                                "{conflict_count} conflito(s) ficarão intactos. Os outros {movable_count} itens podem ser movidos após confirmação."
-                            )
-                        };
-                        ui.colored_label(STATE_IGNORED, message);
                     }
                     if !preview.dependency_warnings.is_empty() {
                         ui.separator();
@@ -4473,63 +4609,64 @@ impl eframe::App for ManagerApp {
                                 .as_deref()
                                 .map(|mods| path_relative_to_mods(&plan.destination, mods))
                                 .unwrap_or_else(|| destination_full.clone());
-                            egui::Frame::default()
-                                .fill(if plan.conflict {
-                                    Color32::from_rgb(74, 35, 40)
-                                } else {
-                                    TABLE_ROW_ODD
-                                })
+                            let (status_label, status_color, status_fill) = preview_plan_badge(
+                                plan,
+                                operation_finished,
+                                self.args.what_if,
+                            );
+                            let accent = if plan.conflict {
+                                PREVIEW_CONFLICT
+                            } else if status_label == "Falha" {
+                                PREVIEW_FAILURE
+                            } else if plan.same_path {
+                                PREVIEW_NEUTRAL
+                            } else if status_label == "Simulação" {
+                                ACTION_BLUE
+                            } else {
+                                PREVIEW_READY
+                            };
+                            let card = egui::Frame::default()
+                                .fill(TABLE_ROW_ODD)
+                                .stroke(egui::Stroke::new(1.0_f32, CONTROL_BORDER))
+                                .rounding(egui::Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&plan.item.name).strong())
                                             .on_hover_text(&source_full);
-                                        ui.weak(plan.item.state.label());
-                                        if plan.conflict {
-                                            ui.colored_label(STATE_IGNORED, "Conflito")
-                                                .on_hover_text(&plan.status);
-                                        } else if plan.same_path {
-                                            ui.colored_label(MUTED_TEXT, "Já organizado")
-                                                .on_hover_text(&plan.status);
-                                        } else if self.args.what_if {
-                                            ui.colored_label(STATE_REVIEW, "Simulação")
-                                                .on_hover_text(&plan.status);
-                                        } else {
-                                            ui.colored_label(ACTION_GREEN, "Será movido")
-                                                .on_hover_text(&plan.status);
-                                        }
+                                        status_badge(
+                                            ui,
+                                            status_label,
+                                            status_color,
+                                            status_fill,
+                                        );
                                     });
-                                    ui.columns(2, |columns| {
-                                        columns[0].horizontal(|ui| {
-                                            ui.weak("Origem");
-                                            ui.add(egui::Label::new(source_relative).truncate())
-                                                .on_hover_text(&source_full);
-                                        });
-                                        columns[1].horizontal(|ui| {
-                                            ui.weak("Destino");
-                                            ui.add(egui::Label::new(destination_relative).truncate())
-                                                .on_hover_text(&destination_full);
-                                        });
-                                    });
+                                    let path_line =
+                                        format!("{source_relative} → {destination_relative}");
+                                    ui.add(egui::Label::new(path_line).truncate())
+                                        .on_hover_text(format!(
+                                            "{source_full} → {destination_full}"
+                                        ));
+                                    if plan.conflict {
+                                        ui.colored_label(PREVIEW_CONFLICT, &plan.status);
+                                    } else if operation_finished
+                                        && (plan.status.starts_with("Falha")
+                                            || plan.status.starts_with("Cancelado")
+                                            || plan.status.starts_with("Nao tentado"))
+                                    {
+                                        ui.colored_label(PREVIEW_FAILURE, &plan.status);
+                                    }
                                 });
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    card.response.rect.left_top(),
+                                    egui::vec2(4.0, card.response.rect.height()),
+                                ),
+                                2.0,
+                                accent,
+                            );
                         }
                     });
-                    if confirmation_input_visible(
-                        preview.confirmation_required,
-                        movable_count,
-                        self.args.what_if,
-                        operation_active,
-                    ) {
-                        ui.horizontal(|ui| {
-                            ui.label("Digite SIM para confirmar:");
-                            ui.add_sized(
-                                [90.0, 26.0],
-                                egui::TextEdit::singleline(&mut preview.confirmation)
-                                    .hint_text("SIM")
-                                    .char_limit(3),
-                            );
-                        });
-                    }
                     if operation_active {
                         ui.horizontal(|ui| {
                             ui.label("Operação em andamento. A cópia cancelável para entre blocos de 1 MiB; renomeações atômicas terminam antes do cancelamento do próximo arquivo.");
@@ -4539,42 +4676,59 @@ impl eframe::App for ManagerApp {
                                 }
                             }
                         });
+                    } else if operation_finished || self.args.what_if {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button("Concluir").clicked() {
+                                    close_requested = true;
+                                }
+                            },
+                        );
                     } else {
                         ui.separator();
-                        if movable_count == 0 {
-                            if ui.button("Fechar prévia").clicked() {
-                                close_requested = true;
+                        ui.horizontal(|ui| {
+                            if confirmation_input_visible(
+                                preview.confirmation_required,
+                                movable_count,
+                                self.args.what_if,
+                                operation_active,
+                                operation_finished,
+                            ) {
+                                ui.label("Digite SIM para confirmar:");
+                                ui.add_sized(
+                                    [90.0, 26.0],
+                                    egui::TextEdit::singleline(&mut preview.confirmation)
+                                        .hint_text("SIM")
+                                        .char_limit(3),
+                                );
                             }
-                        } else {
-                            ui.horizontal(|ui| {
                             let dependencies_confirmed = preview.dependency_warnings.is_empty()
                                 || preview.dependency_confirmed;
                             let confirmation_entered = !preview.confirmation_required
-                                || self.args.what_if
                                 || preview.confirmation == "SIM";
-                            if ui
-                                .add_enabled(
-                                    dependencies_confirmed
-                                        && confirmation_entered,
-                                    egui::Button::new(if self.operation_summary.is_some() {
-                                        "Fechar"
-                                    } else {
-                                        "Confirmar"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                if self.args.what_if || self.operation_summary.is_some() {
-                                    close_requested = true;
-                                } else {
-                                    confirm = true;
-                                }
-                            }
-                            if ui.button("Cancelar").clicked() {
-                                close_requested = true;
-                            }
-                            });
-                        }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if movable_count > 0
+                                        && ui
+                                            .add_enabled(
+                                                dependencies_confirmed && confirmation_entered,
+                                                egui::Button::new(format!(
+                                                    "Mover {movable_count} mods"
+                                                ))
+                                                .fill(ACTION_GREEN),
+                                            )
+                                            .clicked()
+                                    {
+                                        confirm = true;
+                                    }
+                                    if ui.button("Cancelar").clicked() {
+                                        close_requested = true;
+                                    }
+                                },
+                            );
+                        });
                     }
                 });
             if confirm {
@@ -4590,42 +4744,42 @@ impl eframe::App for ManagerApp {
         }
         if self.journal_report_open {
             egui::Window::new("Operações incompletas para revisar")
-                    .open(&mut self.journal_report_open)
-                    .collapsible(false)
-                    .resizable(true)
-                    .default_width(620.0)
-                    .show(context, |ui| {
-                        ui.label(
-                            "Inspeção somente leitura. Nenhuma recuperação automática será executada.",
-                        );
-                        ui.label(
-                            "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
-                        );
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
-                            .show(ui, |ui| {
-                                for inspection in journal_inspections_needing_attention(
-                                    &self.journal_inspections,
-                                ) {
-                                    ui.separator();
-                                    ui.strong(format!(
-                                        "Operação {}{}",
-                                        inspection.operation_id,
-                                        if inspection.incomplete {
-                                            " — incompleta"
-                                        } else {
-                                            " — concluída"
-                                        }
-                                    ));
-                                    for item in &inspection.items {
-                                        for detail in journal_item_details(item) {
-                                            ui.small(detail);
-                                        }
-                                        ui.label(format!("Estado: {}; {}", item.state, item.report));
+                .open(&mut self.journal_report_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .show(context, |ui| {
+                    ui.label(
+                        "Inspeção somente leitura. Nenhuma recuperação automática será executada.",
+                    );
+                    ui.label(
+                        "O jogo mantém o estado dos mods em db.json. Faça backup dele e feche o BeamNG.drive antes de mover.",
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for inspection in journal_inspections_needing_attention(
+                                &self.journal_inspections,
+                            ) {
+                                ui.separator();
+                                ui.strong(format!(
+                                    "Operação {}{}",
+                                    inspection.operation_id,
+                                    if inspection.incomplete {
+                                        " — incompleta"
+                                    } else {
+                                        " — concluída"
                                     }
+                                ));
+                                for item in &inspection.items {
+                                    for detail in journal_item_details(item) {
+                                        ui.small(detail);
+                                    }
+                                    ui.label(format!("Estado: {}; {}", item.state, item.report));
                                 }
-                            });
-                    });
+                            }
+                        });
+                });
         }
         if let Some(message) = &self.toast {
             let mut open = true;
@@ -4734,12 +4888,74 @@ fn confirmation_input_visible(
     movable_count: usize,
     what_if: bool,
     operation_active: bool,
+    operation_finished: bool,
 ) -> bool {
-    confirmation_required && movable_count > 0 && !what_if && !operation_active
+    confirmation_required
+        && movable_count > 0
+        && !what_if
+        && !operation_active
+        && !operation_finished
 }
 
 fn plan_can_move(conflict: bool, same_path: bool) -> bool {
     !conflict && !same_path
+}
+
+fn preview_plan_badge(
+    plan: &PlannedMove,
+    operation_finished: bool,
+    what_if: bool,
+) -> (&'static str, Color32, Color32) {
+    if plan.conflict {
+        (
+            "Conflito (não será movido)",
+            PREVIEW_CONFLICT,
+            Color32::from_rgb(74, 52, 31),
+        )
+    } else if plan.same_path {
+        (
+            "Já organizado",
+            PREVIEW_NEUTRAL,
+            Color32::from_rgb(54, 63, 70),
+        )
+    } else if !operation_finished && what_if {
+        (
+            "Simulação",
+            Color32::from_rgb(147, 197, 253),
+            Color32::from_rgb(36, 57, 78),
+        )
+    } else if !operation_finished {
+        (
+            "Pronto para mover",
+            PREVIEW_READY,
+            Color32::from_rgb(35, 75, 58),
+        )
+    } else if plan.status == "Movido" {
+        ("Movido", PREVIEW_READY, Color32::from_rgb(35, 75, 58))
+    } else if plan.status.starts_with("Falha") {
+        ("Falha", PREVIEW_FAILURE, Color32::from_rgb(76, 39, 43))
+    } else if plan.status.starts_with("Cancelado") {
+        ("Cancelado", PREVIEW_NEUTRAL, Color32::from_rgb(54, 63, 70))
+    } else if plan.status.starts_with("Não tentado") || plan.status.starts_with("Nao tentado") {
+        (
+            "Não tentado",
+            PREVIEW_NEUTRAL,
+            Color32::from_rgb(54, 63, 70),
+        )
+    } else {
+        ("Não movido", PREVIEW_NEUTRAL, Color32::from_rgb(54, 63, 70))
+    }
+}
+
+fn status_badge(ui: &mut egui::Ui, text: &str, foreground: Color32, background: Color32) {
+    egui::Frame::default()
+        .fill(background)
+        .stroke(egui::Stroke::new(1.0_f32, foreground))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(foreground).strong());
+        });
 }
 
 fn journal_inspections_needing_attention(
@@ -4843,11 +5059,36 @@ mod tests {
     }
 
     #[test]
-    fn conflicted_preview_requires_confirmation_only_when_items_can_move() {
-        assert!(confirmation_input_visible(true, 2, false, false));
-        assert!(!confirmation_input_visible(true, 0, false, false));
-        assert!(!confirmation_input_visible(true, 2, true, false));
-        assert!(!confirmation_input_visible(true, 2, false, true));
+    fn preview_confirmation_only_shows_when_action_is_pending() {
+        assert!(confirmation_input_visible(true, 2, false, false, false));
+        assert!(!confirmation_input_visible(true, 0, false, false, false));
+        assert!(!confirmation_input_visible(true, 2, true, false, false));
+        assert!(!confirmation_input_visible(true, 2, false, true, false));
+        assert!(!confirmation_input_visible(true, 2, false, false, true));
+    }
+
+    #[test]
+    fn operation_result_counts_moves_conflicts_failures_and_cancellations() {
+        let outcomes = [
+            MoveOutcome::Moved,
+            MoveOutcome::Moved,
+            MoveOutcome::Failed("synthetic failure".to_owned()),
+            MoveOutcome::Cancelled,
+            MoveOutcome::NotAttempted,
+        ];
+        let summary = summarize_move_outcomes(2, outcomes.iter());
+
+        assert_eq!(
+            summary,
+            OperationResultSummary {
+                moved: 2,
+                ignored_conflicts: 2,
+                failed: 1,
+                cancelled: 1,
+                not_attempted: 1,
+                detail: None,
+            }
+        );
     }
 
     #[test]

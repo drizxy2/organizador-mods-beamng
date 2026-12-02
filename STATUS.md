@@ -2,12 +2,23 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
+## Preparação da prerelease v0.2.6
+- Estado: Implementado (aguardando teste).
+- Feito: badges de resumo, callout do `db.json`, cards neutros com status e motivo do conflito, caminhos em uma linha e estados separados para prévia e resultado; após a operação, o modal mostra contagens finais e somente **Concluir**.
+- Versão: `Cargo.toml`/`Cargo.lock` atualizados para `0.2.6`; o changelog e o README de distribuição registram a revisão parcial de conflitos e os estados separados do modal.
+- Validação após o bump: `cargo fmt` e `cargo fmt -- --check` passaram; Clippy offline com `-D warnings` passou; testes offline passaram (51 da biblioteca + 20 da GUI; 71 aprovados, 1 benchmark ignorado; doc-tests: 0); build release offline, `cargo metadata` (versão `0.2.6`) e `git diff --check` passaram.
+- Assets preparados: `dist\beamng-mods-v0.2.6.exe` (6.707.712 bytes; SHA-256 `8bf0f634218862d0e9fb5db813581ab3054657ac80f2c0708173dce19a834508`) e `dist\beamng-mods-v0.2.6-win64.zip` (3.069.787 bytes; SHA-256 `ef86cf5ef12a1d9e32368fb5fe68fa4d2bb563e07a8f22f8c8ac02433e08a70b`); ZIP contém somente `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz; ambos os hashes foram verificados contra os arquivos.
+- Escopo: testes unitários usam fixtures sintéticas; GUI/demo não foi iniciada; nenhuma pasta real de mods, journal real ou `db.json` foi acessado.
+- Pendente: publicação da prerelease e teste visual do usuário usando somente `--demo`; a versão não deve ser marcada estável antes da validação manual.
+- Git: tag e release `v0.2.6` ainda não criadas; não será feito push da branch `master`.
+- Notion: dry-run mostrou 0 alterações planejadas no checklist (8/11, 72%); sync live bloqueado pela regra de escopo, que exige uma alteração planejada real.
+
 ## Organização parcial diante de conflitos — correção local
 - Estado: Implementado (aguardando teste).
 - Feito: prévia lista conflitos; a execução seleciona somente planos sem conflito, deixando cada destino já ocupado ou duplicado sem alteração.
-- Validação: `cargo fmt` e `cargo fmt -- --check` passaram; Clippy offline com `-D warnings` passou após remover a variável não usada `planned_count`; `cargo test --offline` passou (51 testes da biblioteca + 19 da GUI; 70 passaram, 1 benchmark ignorado; doc-tests: 0); build release offline e `git diff --check` passaram.
+- Validação: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml` e `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passaram; Clippy offline com `-D warnings` passou; `cargo test --manifest-path .\rust\beamng-mods\Cargo.toml --offline` passou (51 testes da biblioteca + 20 da GUI; 71 passaram, 1 benchmark ignorado; doc-tests: 0); build release offline e `git diff --check` passaram.
 - Escopo: testes usam fixtures/caminhos sintéticos; nenhuma GUI/demo foi iniciada e nenhum mod real, journal do usuário ou `db.json` foi acessado. Nenhum asset foi atualizado.
-- Pendente: teste manual do usuário; mudança local não publicada.
+- Pendente: teste manual do usuário; a correção foi commitada localmente em `9716b1d`, sem publicação.
 - Notion: dry-run mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
 
 ## Validação local do teste de responsividade — 2026-12-02
