@@ -2,14 +2,14 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
-## Clareza da prévia — v0.2.5 preparada
-- Estado: Implementado (aguardando teste); publicação como prerelease pendente.
+## Clareza da prévia — prerelease v0.2.5 publicada
+- Estado: Implementado (aguardando teste); prerelease publicada em https://github.com/drizxy2/organizador-mods-beamng/releases/tag/v0.2.5.
 - Feito: `Organizar por categoria` preserva Ativo/Desativado e escolhe a árvore correspondente; conflitos contam itens bloqueados, dizem que zero serão movidos, escondem o campo `SIM` e oferecem apenas fechar; cada linha separa nome/estado e origem/destino.
 - Segurança preservada: conflitos continuam bloqueando o lote inteiro; movimentação segue pela mesma prévia e worker, sem mudança nas guardas de processo, validação ZIP, não sobrescrita ou journal.
 - Validação offline: fmt, Clippy (`-D warnings`), 69 testes (1 benchmark ignorado), build release e `git diff --check` passaram.
-- Assets preparados: `dist\beamng-mods-v0.2.5.exe` (6.709.760 bytes; SHA-256 `1763a3a2067af6c72da0d0c527f27e3cdf3367e6853c96bb3fb62cb9644e9f37`) e `dist\beamng-mods-v0.2.5-win64.zip` (3.068.947 bytes; SHA-256 `2aa63ab28bafa4b490a596625e89440c42599bac3aec751c0730c30c70c524cc`). Ambos conferem com `dist\SHA256SUMS.txt`; o ZIP contém `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz.
+- Assets publicados: `beamng-mods-v0.2.5.exe` (6.709.760 bytes; SHA-256 `1763a3a2067af6c72da0d0c527f27e3cdf3367e6853c96bb3fb62cb9644e9f37`) e `beamng-mods-v0.2.5-win64.zip` (3.068.947 bytes; SHA-256 `2aa63ab28bafa4b490a596625e89440c42599bac3aec751c0730c30c70c524cc`); ambos conferem com `SHA256SUMS.txt`. O ZIP contém `beamng-mods.exe`, `README-uso.txt` e `CHANGELOG.md` na raiz.
 - Escopo: testes sintéticos com caminhos temporários; GUI não foi iniciada. Nenhuma pasta real de mods, journal real ou `db.json` foi acessado.
-- Pendente: validação manual da prévia usando somente `--demo`; v0.2.5 não deve ser marcada estável antes disso.
+- Pendente: validação manual da prévia usando somente `--demo`; esta versão continua prerelease e não foi marcada estável.
 - Notion: dry-run inicial mostrou 0 alterações de checklist (8/11, 72%); sync live permanece bloqueado pela regra de escopo.
 
 ## Correções da GUI — prerelease v0.2.4 publicada
