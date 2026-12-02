@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0-rc.2 — 2026-12-01
+
+### Fixed
+- `lua/ge/extensions/` sem conteúdo próprio de veículo, mapa, UI ou gráfico agora é classificado como Biblioteca.
+- Mods sem evidência suficiente recebem a etiqueta Outros em vez de uma etiqueta vazia.
+- O cache de etiquetas foi invalidado para recalcular os resultados com as regras atualizadas.
+
+### Validation
+- `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passed.
+- `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passed.
+- `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passed (38 library tests + 9 GUI tests).
+- `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passed.
+- Real BeamNG.drive end-to-end testing and manual heuristic review remain pending; this is not a stable release.
+
 ## 0.2.0-rc.1 — 2026-12-01
 
 ### Added

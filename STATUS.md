@@ -2,6 +2,15 @@
 
 **Estado do projeto: Implementado (aguardando teste)**
 
+## Release candidate 0.2.0-rc.2 — 2026-12-01
+- Estado desta entrega: Implementado (aguardando teste); não é uma versão estável.
+- Feito: classificação de `lua/ge/extensions/` como Biblioteca quando não há conteúdo próprio, etiqueta principal `Outros` para itens sem evidência suficiente e invalidação do cache de etiquetas; README e changelog atualizados.
+- Validação: `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou; `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou; `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (38 testes da biblioteca + 9 da GUI); `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou.
+- Artefatos conferidos: `dist\beamng-mods-v0.2.0-rc.2.exe` (SHA-256 `4f47e6eb91e2f8ae391fc9c04ad415c737589da3948b06243c2c17dda245b538`) e `dist\beamng-mods-v0.2.0-rc.2-win64.zip` (SHA-256 `11407a6f51d0e8a457133be68b21543007fdee2dc6dee39b1e375b157c83aaff`); pacote contém somente executável, `README-uso.txt` e `CHANGELOG.md`. `dist\SHA256SUMS.txt` registra os dois hashes.
+- Pendente: revisão manual das heurísticas e teste E2E com o BeamNG real continuam exigidos antes de qualquer versão estável.
+- Segurança/escopo: nenhum mod real ou `db.json` foi lido, modificado ou movido nesta tarefa; relatórios locais permanecem fora do pacote e do Git.
+- Notion: dry-run do projeto após esta atualização mostrou 0 alterações de checklist; sync live não executado porque a regra exige uma alteração planejada real.
+
 ## Release candidate 0.2.0-rc.1 — 2026-12-01
 - Estado desta entrega: Implementado (aguardando teste); sem tag estável.
 - Versão SemVer: `0.2.0-rc.1`, por incluir o relatório CSV/texto e ajustes de interface/classificação compatíveis; a revisão de heurística e o E2E real ainda exigem validação.

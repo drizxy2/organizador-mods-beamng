@@ -33,7 +33,7 @@ pub const MANAGED_FOLDERS: [&str; 9] = [
 pub const MAX_METADATA_BYTES: u64 = 1_048_576;
 const MAX_INFO_JSON_FILES: usize = 5;
 const MAX_CLASSIFICATION_PATHS: usize = 256;
-pub const WHAT_CHANGES_TAGS: [&str; 7] = [
+pub const WHAT_CHANGES_TAGS: [&str; 8] = [
     "Mapa",
     "Veículo",
     "Mecânica",
@@ -41,6 +41,7 @@ pub const WHAT_CHANGES_TAGS: [&str; 7] = [
     "Gráfico",
     "Som",
     "Biblioteca",
+    "Outros",
 ];
 const BASE_VEHICLE_FOLDERS: &[&str] = &[
     "200bx",
@@ -742,7 +743,7 @@ fn read_info_json<R: Read + Seek>(
 
 fn is_classification_path(path: &str) -> bool {
     path.starts_with("ui/")
-        || path.starts_with("lua/ge/extensions/ui/")
+        || path.starts_with("lua/ge/extensions/")
         || path.starts_with("lua/common/")
         || path.starts_with("levels/")
         || path.starts_with("gameplay/")
@@ -1033,7 +1034,6 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                 .filter(|folder| !folder.is_empty())
         })
         .collect();
-    let has_vehicle_folder = !vehicle_folders.is_empty();
     let new_vehicle_folders: Vec<_> = vehicle_folders
         .iter()
         .filter(|folder| {
@@ -1048,20 +1048,28 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
         })
         .collect();
     let has_new_vehicle = new_vehicle_folders.len() == 1;
+    let has_vehicle_assets = paths.iter().any(|path| {
+        path.starts_with("vehicles/")
+            && [".dae", ".jbeam", ".pc"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+    });
     let has_map =
         metadata_labels.contains("Mapa") || paths.iter().any(|path| path.starts_with("levels/"));
     let has_mechanics = metadata_labels.contains("Mecânica")
         || paths.iter().any(|path| {
             path.starts_with("lua/vehicle/")
-                || (path.starts_with("lua/ge/extensions/")
-                    && !path.starts_with("lua/ge/extensions/ui/"))
                 || path.starts_with("gameplay/")
                 || (path.starts_with("vehicles/")
                     && path.ends_with(".jbeam")
                     && path.split('/').nth(1).is_some_and(|folder| {
-                        (folder != "common" && is_base_vehicle_folder(folder))
-                            || (folder == "common" && !explicit_library_tag)
+                        (folder == "common" && !explicit_library_tag)
+                            || (folder != "common"
+                                && (is_base_vehicle_folder(folder) || !has_new_vehicle))
                     }))
+                || (path.starts_with("vehicles/common/")
+                    && path.ends_with(".dds")
+                    && !explicit_library_tag)
         });
     let has_ui = metadata_labels.contains("UI")
         || paths
@@ -1087,8 +1095,10 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
                     .iter()
                     .any(|suffix| path.ends_with(suffix))
         });
-    library_signal |= paths.iter().any(|path| path.starts_with("lua/common/"));
-    let bundled_vehicle_or_map_assets = has_vehicle_folder || has_map;
+    library_signal |= paths
+        .iter()
+        .any(|path| path.starts_with("lua/common/") || path.starts_with("lua/ge/extensions/"));
+    let bundled_vehicle_or_map_assets = has_vehicle_assets || has_map;
     let mut labels = HashSet::new();
     if has_map {
         labels.insert("Mapa");
@@ -1111,6 +1121,9 @@ fn classify_what_changes(paths: &[String], metadata: &Metadata) -> Vec<String> {
     let has_own_content = !labels.is_empty();
     if (library_signal || explicit_library_tag) && !has_own_content {
         labels.insert("Biblioteca");
+    }
+    if labels.is_empty() {
+        labels.insert("Outros");
     }
     WHAT_CHANGES_TAGS
         .iter()
@@ -2104,7 +2117,29 @@ mod tests {
         )
         .expect("dependency-only zip");
         let dependency_item = inspect_mod(&dependency_only).expect("inspect dependency-only");
-        assert!(dependency_item.what_changes.is_empty());
+        assert_eq!(dependency_item.what_changes, ["Outros"]);
+
+        let global_extension = root.join("global-extension.zip");
+        create_zip(
+            &global_extension,
+            &[("lua/ge/extensions/shared_api.lua", b"shared API")],
+        )
+        .expect("global extension zip");
+        let global_extension_item =
+            inspect_mod(&global_extension).expect("inspect global extension");
+        assert_eq!(global_extension_item.what_changes, ["Biblioteca"]);
+
+        let ui_extension = root.join("ui-extension.zip");
+        create_zip(
+            &ui_extension,
+            &[
+                ("lua/ge/extensions/shared_api.lua", b"shared API"),
+                ("ui/modules/example.js", b""),
+            ],
+        )
+        .expect("UI extension zip");
+        let ui_extension_item = inspect_mod(&ui_extension).expect("inspect UI extension");
+        assert_eq!(ui_extension_item.what_changes, ["UI"]);
 
         let library_with_vehicle = root.join("library-with-vehicle.zip");
         create_zip(
@@ -2256,6 +2291,45 @@ mod tests {
 
         let item = inspect_mod(&archive).expect("inspect multi-vehicle parts");
         assert_eq!(item.what_changes, ["Mecânica"]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn classifies_vehicle_parts_and_engine_sounds_without_blank_tags() {
+        let root = temp_dir();
+        let parts = root.join("multi-brand-parts.zip");
+        create_zip(
+            &parts,
+            &[
+                ("vehicles/brz/brakes.jbeam", b""),
+                ("vehicles/gr86/brakes.jbeam", b""),
+            ],
+        )
+        .expect("multi-brand parts zip");
+        let parts_item = inspect_mod(&parts).expect("inspect multi-brand parts");
+        assert_eq!(parts_item.what_changes, ["Mecânica"]);
+
+        let engine_sounds = root.join("engine-sounds.zip");
+        create_zip(
+            &engine_sounds,
+            &[
+                ("vehicles/enginesounds/2jz/idle.wav", b""),
+                ("vehicles/coupe/", b""),
+            ],
+        )
+        .expect("engine sounds zip");
+        let engine_sounds_item = inspect_mod(&engine_sounds).expect("inspect engine sounds");
+        assert_eq!(engine_sounds_item.what_changes, ["Som"]);
+
+        let shared_tire_texture = root.join("shared-tire-texture.zip");
+        create_zip(
+            &shared_tire_texture,
+            &[("vehicles/common/tires/tire.dds", b"")],
+        )
+        .expect("shared tire texture zip");
+        let shared_tire_item =
+            inspect_mod(&shared_tire_texture).expect("inspect shared tire texture");
+        assert_eq!(shared_tire_item.what_changes, ["Mecânica"]);
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
