@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use beamng_mods::{
     candidate_mods_paths, canonical_what_changes, create_zip, default_journal_directory,
     destination_path, duplicate_groups, execute_moves_with_progress_and_journal, find_conflicts,
@@ -718,6 +720,7 @@ fn write_recursive_tag_report(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> eframe::Result<()> {
+    attach_parent_console();
     let timing_started = Instant::now();
     let mut args = match parse_args() {
         Ok(args) => args,
@@ -796,6 +799,22 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 #[derive(Default)]
 struct Args {
@@ -1320,6 +1339,7 @@ struct ManagerApp {
     operation_progress: Option<MoveProgress>,
     operation_summary: Option<String>,
     journal_inspections: Vec<JournalInspection>,
+    journal_report_open: bool,
     journal_report_error: Option<String>,
     close_guard: OperationCloseGuard,
     toast: Option<String>,
@@ -1347,6 +1367,9 @@ impl ManagerApp {
                     Some("LOCALAPPDATA/XDG_CONFIG_HOME nao esta definido; o journal nao pode ser localizado.".to_owned()),
                 ),
             };
+        let journal_report_open = journal_inspections_needing_attention(&journal_inspections)
+            .next()
+            .is_some();
         let mut app = Self {
             args,
             scan_context: context.egui_ctx.clone(),
@@ -1400,6 +1423,7 @@ impl ManagerApp {
             operation_progress: None,
             operation_summary: None,
             journal_inspections,
+            journal_report_open,
             journal_report_error,
             close_guard: OperationCloseGuard::default(),
             toast: None,
@@ -4524,8 +4548,9 @@ impl eframe::App for ManagerApp {
                 ui.colored_label(STATE_IGNORED, format!("Journal: {error}"));
             });
         }
-        if !self.journal_inspections.is_empty() {
-            egui::Window::new("Operações incompletas detectadas")
+        if self.journal_report_open {
+            egui::Window::new("Operações incompletas para revisar")
+                    .open(&mut self.journal_report_open)
                     .collapsible(false)
                     .resizable(true)
                     .default_width(620.0)
@@ -4539,7 +4564,9 @@ impl eframe::App for ManagerApp {
                         egui::ScrollArea::vertical()
                             .max_height(260.0)
                             .show(ui, |ui| {
-                                for inspection in &self.journal_inspections {
+                                for inspection in journal_inspections_needing_attention(
+                                    &self.journal_inspections,
+                                ) {
                                     ui.separator();
                                     ui.strong(format!(
                                         "Operação {}{}",
@@ -4647,6 +4674,14 @@ fn action_label(action: SourceState) -> &'static str {
     }
 }
 
+fn journal_inspections_needing_attention(
+    inspections: &[JournalInspection],
+) -> impl Iterator<Item = &JournalInspection> {
+    inspections
+        .iter()
+        .filter(|inspection| inspection.incomplete)
+}
+
 fn dependency_warnings(
     items: &[ModItem],
     plans: &[PlannedMove],
@@ -4737,6 +4772,27 @@ mod tests {
         assert!(typed_confirmation_required(10, false, false));
         assert!(typed_confirmation_required(1, true, false));
         assert!(typed_confirmation_required(1, false, true));
+    }
+
+    #[test]
+    fn completed_journals_are_not_shown_as_incomplete() {
+        let inspections = vec![
+            JournalInspection {
+                operation_id: "completed".to_owned(),
+                items: Vec::new(),
+                incomplete: false,
+            },
+            JournalInspection {
+                operation_id: "needs-review".to_owned(),
+                items: Vec::new(),
+                incomplete: true,
+            },
+        ];
+
+        let operation_ids: Vec<_> = journal_inspections_needing_attention(&inspections)
+            .map(|inspection| inspection.operation_id.as_str())
+            .collect();
+        assert_eq!(operation_ids, ["needs-review"]);
     }
 
     #[test]

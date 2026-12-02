@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.4 — 2026-12-02
+
+### Fixed
+- A inicialização da GUI não exibe mais journals concluídos como operações incompletas; o relatório somente leitura aparece apenas para operações que exigem revisão (inclusive estados desconhecidos) e pode ser fechado.
+- A versão release no Windows não abre uma janela de console junto da GUI; comandos executados em terminal continuam conectados ao console pai.
+
+### Validation
+- `cargo fmt --manifest-path .\rust\beamng-mods\Cargo.toml -- --check` passou.
+- `cargo clippy --offline --manifest-path .\rust\beamng-mods\Cargo.toml -- -D warnings` passou.
+- `cargo test --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou (67 testes; 1 benchmark ignorado).
+- `cargo build --release --offline --manifest-path .\rust\beamng-mods\Cargo.toml` passou; `--help` permaneceu visível no terminal e o executável PE usa subsystem GUI (2).
+- Revisão manual da GUI em `--demo` e teste E2E com BeamNG real permanecem pendentes; esta publicação é uma prerelease até validação do usuário.
+
 ## 0.2.3 — 2026-12-02
 
 ### Changed

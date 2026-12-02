@@ -2541,7 +2541,10 @@ pub fn inspect_journals(journal_directory: &Path) -> Result<Vec<JournalInspectio
                         "Operacao interrompida antes da conclusao deste item; nenhuma recuperacao automatica sera executada."
                             .to_owned()
                     }
-                    _ => "Estado desconhecido; inspecao somente leitura.".to_owned(),
+                    _ => {
+                        incomplete = true;
+                        "Estado desconhecido; inspecao somente leitura.".to_owned()
+                    }
                 };
                 items.push(JournalInspectionItem {
                     source,
@@ -4316,7 +4319,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_reconciles_partial_complete_promoted_and_completed_states() {
+    fn journal_reconciles_partial_complete_promoted_completed_and_unknown_states() {
         let root = temp_dir();
         let journal = root.join("app-journal");
         let source = root.join("source.zip");
@@ -4379,6 +4382,15 @@ mod tests {
         std::fs::remove_file(&source).expect("remove synthetic source");
         let inspection = inspect_journals(&journal).expect("completed inspect");
         assert!(!inspection[0].incomplete);
+        operation
+            .set_item_state(&source, &destination, "UnknownState", None)
+            .expect("unknown state");
+        persist_journal_operation(&journal, &operation).expect("unknown journal");
+        let inspection = inspect_journals(&journal).expect("unknown inspect");
+        assert!(inspection[0].incomplete);
+        assert!(inspection[0].items[0]
+            .report
+            .contains("Estado desconhecido"));
         let repeated = inspect_journals(&journal).expect("repeat inspect");
         assert_eq!(inspection[0].operation_id, repeated[0].operation_id);
         std::fs::remove_dir_all(root).expect("cleanup");
